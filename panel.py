@@ -1845,9 +1845,10 @@ class AdminHubView(discord.ui.View):
 def hub_feed_embed(guild: discord.Guild, bot: commands.Bot) -> discord.Embed:
     ch_id = bot.db.get_community_feed_channel(guild.id)
     ch_txt = f"<#{ch_id}>" if ch_id else "Not set — pick a channel below"
+    tmdb_ready = bool(config.TMDB_API_KEY or config.TMDB_READ_TOKEN)
     tmdb_txt = (
         f"Enabled (≥{config.MOVIE_MIN_RATING}/10, ≥{config.MOVIE_MIN_VOTES} votes)"
-        if config.TMDB_API_KEY
+        if tmdb_ready
         else "Off — add `TMDB_API_KEY` to `.env` to enable"
     )
     embed = discord.Embed(

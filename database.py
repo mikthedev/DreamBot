@@ -117,13 +117,19 @@ class Database:
                     item_key TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     title TEXT NOT NULL,
+                    channel_id INTEGER,
                     thread_id INTEGER,
+                    delete_after_at TEXT,
+                    deleted_at TEXT,
                     posted_at TEXT NOT NULL DEFAULT (datetime('now')),
                     PRIMARY KEY (guild_id, item_key)
                 )
                 """
             )
+            self._ensure_column(conn, "community_feed_posts", "channel_id", "INTEGER")
             self._ensure_column(conn, "community_feed_posts", "thread_id", "INTEGER")
+            self._ensure_column(conn, "community_feed_posts", "delete_after_at", "TEXT")
+            self._ensure_column(conn, "community_feed_posts", "deleted_at", "TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS reminders (
@@ -2244,7 +2250,7 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT item_key, kind, title, thread_id, posted_at
+                SELECT item_key, kind, title, channel_id, thread_id, delete_after_at, deleted_at, posted_at
                 FROM community_feed_posts
                 WHERE guild_id = ? AND item_key = ?
                 """,
@@ -2262,17 +2268,52 @@ class Database:
         kind: str,
         title: str,
         thread_id: int | None = None,
+        channel_id: int | None = None,
+        delete_after_at: str | None = None,
     ) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO community_feed_posts (guild_id, item_key, kind, title, thread_id)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO community_feed_posts (
+                    guild_id, item_key, kind, title, channel_id, thread_id, delete_after_at, deleted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(guild_id, item_key) DO UPDATE SET
+                    channel_id = COALESCE(excluded.channel_id, community_feed_posts.channel_id),
                     thread_id = COALESCE(excluded.thread_id, community_feed_posts.thread_id),
+                    delete_after_at = COALESCE(excluded.delete_after_at, community_feed_posts.delete_after_at),
+                    deleted_at = NULL,
                     posted_at = datetime('now')
                 """,
-                (guild_id, item_key, kind, title, thread_id),
+                (guild_id, item_key, kind, title, channel_id, thread_id, delete_after_at),
+            )
+
+    def list_community_feed_due_to_delete(self, now_iso: str) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT guild_id, channel_id, thread_id
+                FROM community_feed_posts
+                WHERE thread_id IS NOT NULL
+                  AND delete_after_at IS NOT NULL
+                  AND deleted_at IS NULL
+                  AND delete_after_at <= ?
+                """,
+                (now_iso,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_community_feed_thread_deleted(
+        self, guild_id: int, thread_id: int, deleted_at_iso: str
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE community_feed_posts
+                SET deleted_at = ?
+                WHERE guild_id = ? AND thread_id = ?
+                """,
+                (deleted_at_iso, guild_id, thread_id),
             )
 
     def unmark_community_feed_posted(self, guild_id: int, item_key: str) -> None:

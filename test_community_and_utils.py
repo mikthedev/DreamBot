@@ -6,7 +6,9 @@ from pathlib import Path
 from community_feed import (
     build_movie_card,
     build_showcase_list_post,
+    compute_free_delete_at,
     filter_steam_deals,
+    is_holiday_season,
     parse_epic_free_games,
 )
 from database import Database
@@ -98,12 +100,38 @@ def test_fancy_showcase_bundles_multiple_free_games():
         free_cards, _ = filter_steam_deals(raw)
         title, content, embeds, view = build_showcase_list_post(free_cards, kind="free")
         assert "Portal" in title and "Hades" in title
-        assert content and "Free Games" in content
-        # 1 visual card per game — NO duplicate summary embed!
+        assert content is None  # clean editorial cards without spammy top content
         assert len(embeds) == 2
         assert len(view.children) == 2
 
     asyncio.run(check())
+
+
+def test_holiday_season_and_15day_auto_delete(tmp_path: Path):
+    assert is_holiday_season(datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)) is True
+    assert is_holiday_season(datetime(2026, 3, 15, 12, 0, tzinfo=timezone.utc)) is False
+
+    posted = datetime(2026, 12, 26, 20, 0, tzinfo=timezone.utc)
+    # Normal 24h promo -> deletes at posted + 15 days
+    short_end = int(datetime(2026, 12, 27, 16, 0, tzinfo=timezone.utc).timestamp())
+    del_short = compute_free_delete_at(posted, [short_end])
+    assert (del_short - posted).days == 15
+
+    # Long 20-day promo -> waits until 24h AFTER promo ends so it never collides!
+    long_end = int(datetime(2027, 1, 15, 16, 0, tzinfo=timezone.utc).timestamp())
+    del_long = compute_free_delete_at(posted, [long_end])
+    assert del_long > datetime.fromtimestamp(long_end, tz=timezone.utc)
+
+    # DB due-to-delete query survives restarts
+    db = Database(tmp_path / "cleanup.db")
+    db.mark_community_feed_posted(
+        1, "epic:test", "free", "Test", thread_id=555, channel_id=10,
+        delete_after_at="2026-12-20T00:00:00+00:00",
+    )
+    due = db.list_community_feed_due_to_delete("2026-12-26T00:00:00+00:00")
+    assert len(due) == 1 and due[0]["thread_id"] == 555
+    db.mark_community_feed_thread_deleted(1, 555, "2026-12-26T00:01:00+00:00")
+    assert db.list_community_feed_due_to_delete("2026-12-26T00:02:00+00:00") == []
 
 
 def test_steam_deals_strict_quality_bar():

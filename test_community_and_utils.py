@@ -149,3 +149,15 @@ def test_parse_when_and_db_reminders(tmp_path: Path):
     assert len(db.list_due_reminders(datetime(2026, 12, 26, 20, 31, tzinfo=timezone.utc).isoformat())) == 1
     assert db.cancel_reminder(rid, 3) is True
     assert db.list_user_reminders(1, 3) == []
+
+    # Community feed channel settings + deduplication
+    assert db.get_community_feed_channel(1) is None
+    db.set_community_feed_channel(1, 999)
+    assert db.get_community_feed_channel(1) == 999
+    assert db.list_community_feed_guilds() == [(1, 999)]
+    assert db.was_community_feed_posted(1, "epic:hades") is False
+    db.mark_community_feed_posted(1, "epic:hades", "free", "Hades")
+    assert db.was_community_feed_posted(1, "epic:hades") is True
+    assert db.count_community_feed_recent(1, "free", 24) == 1
+    db.set_community_feed_channel(1, None)
+    assert db.get_community_feed_channel(1) is None

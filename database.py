@@ -2210,7 +2210,7 @@ class Database:
     # --- Community Feed (curated free games, deals, movies) ---
 
     def get_community_feed_channel(self, guild_id: int) -> int | None:
-        settings = self.get_guild_settings(guild_id)
+        settings = self.get_settings(guild_id)
         if not settings or not settings["community_feed_channel_id"]:
             return None
         return int(settings["community_feed_channel_id"])

@@ -558,6 +558,8 @@ class AdminHubView(discord.ui.View):
             self._add_welcome_controls()
         elif self.page == "overwatch":
             self._add_overwatch_controls()
+        elif self.page == "feed":
+            self._add_feed_controls()
         elif self.page == "onboard":
             self._add_onboard_controls()
         elif self.page == "anniversary":
@@ -605,6 +607,12 @@ class AdminHubView(discord.ui.View):
                     value="overwatch",
                     description="Patches & Counterwatch tier list",
                     emoji="🎯",
+                ),
+                discord.SelectOption(
+                    label="Community Feed",
+                    value="feed",
+                    description="Curated free games, deals & movies",
+                    emoji="🎮",
                 ),
                 discord.SelectOption(
                     label="Play together",
@@ -661,6 +669,8 @@ class AdminHubView(discord.ui.View):
             return hub_welcome_embed(guild, self.bot)
         if self.page == "overwatch":
             return hub_overwatch_embed(guild, self.bot)
+        if self.page == "feed":
+            return hub_feed_embed(guild, self.bot)
         if self.page == "play":
             return hub_play_embed(guild, self.bot)
         if self.page == "play_setup":
@@ -1740,6 +1750,118 @@ class AdminHubView(discord.ui.View):
         post_btn.callback = post
         self.add_item(preview_btn)
         self.add_item(post_btn)
+
+    def _add_feed_controls(self) -> None:
+        ch_pick = discord.ui.ChannelSelect(
+            placeholder="Pick Text or Forum channel for Community Feed…",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.forum],
+            min_values=1,
+            max_values=1,
+            row=1,
+        )
+
+        async def on_pick(inter: discord.Interaction) -> None:
+            if not await self._admin_ok(inter):
+                return
+            ch = ch_pick.values[0]
+            self.bot.db.set_community_feed_channel(self.guild_id, int(ch.id))
+            self._rebuild()
+            await inter.response.edit_message(
+                embed=self.embed_for(inter.guild),
+                view=self,
+            )
+
+        ch_pick.callback = on_pick
+        self.add_item(ch_pick)
+
+        async def run_kind(inter: discord.Interaction, kind: str) -> None:
+            if not await self._admin_ok(inter):
+                return
+            ch_id = self.bot.db.get_community_feed_channel(self.guild_id)
+            if not ch_id:
+                await inter.response.send_message(
+                    "Pick a channel above first.", ephemeral=True
+                )
+                return
+            cog = self.bot.get_cog("CommunityFeedCog")
+            if not cog:
+                await inter.response.send_message(
+                    "CommunityFeedCog is not loaded.", ephemeral=True
+                )
+                return
+            await inter.response.defer(ephemeral=True)
+            count = await cog.run_feed_for_guild(self.guild_id, ch_id, only_kind=kind)
+            await inter.followup.send(
+                f"Posted **{count}** new curated item(s) to <#{ch_id}>."
+                if count
+                else "No new items cleared the quality bar right now (or they were already posted).",
+                ephemeral=True,
+            )
+
+        async def post_all(inter: discord.Interaction) -> None:
+            await run_kind(inter, "all")
+
+        async def post_free(inter: discord.Interaction) -> None:
+            await run_kind(inter, "free")
+
+        async def post_deals(inter: discord.Interaction) -> None:
+            await run_kind(inter, "deals")
+
+        async def post_movies(inter: discord.Interaction) -> None:
+            await run_kind(inter, "movies")
+
+        async def disable_feed(inter: discord.Interaction) -> None:
+            if not await self._admin_ok(inter):
+                return
+            self.bot.db.set_community_feed_channel(self.guild_id, None)
+            self._rebuild()
+            await inter.response.edit_message(
+                embed=self.embed_for(inter.guild),
+                view=self,
+            )
+
+        for label, style, cb, row in (
+            ("Check & post now", discord.ButtonStyle.success, post_all, 2),
+            ("Free Games", discord.ButtonStyle.primary, post_free, 2),
+            ("Standout Deal", discord.ButtonStyle.primary, post_deals, 2),
+            ("Movie Pick", discord.ButtonStyle.primary, post_movies, 2),
+            ("Disable feed", discord.ButtonStyle.danger, disable_feed, 3),
+        ):
+            btn = discord.ui.Button(label=label, style=style, row=row)
+            btn.callback = cb
+            self.add_item(btn)
+
+
+def hub_feed_embed(guild: discord.Guild, bot: commands.Bot) -> discord.Embed:
+    ch_id = bot.db.get_community_feed_channel(guild.id)
+    ch_txt = f"<#{ch_id}>" if ch_id else "Not set — pick a channel below"
+    tmdb_txt = (
+        f"Enabled (≥{config.MOVIE_MIN_RATING}/10, ≥{config.MOVIE_MIN_VOTES} votes)"
+        if config.TMDB_API_KEY
+        else "Off — add `TMDB_API_KEY` to `.env` to enable"
+    )
+    embed = discord.Embed(
+        title="🎮 Community Feed",
+        description=(
+            "Curated high-quality **Free Games** (Steam & Epic), **Standout Steam Deals**, "
+            "and **Movie Picks**. Works in both **Text** and **Forum** channels."
+        ),
+        color=0x22C55E if ch_id else 0x5865F2,
+    )
+    embed.add_field(name="Channel", value=ch_txt, inline=False)
+    embed.add_field(
+        name="Steam Freebies",
+        value=f"≥{config.STEAM_FREE_MIN_RATING}% rating · ≥{config.STEAM_FREE_MIN_REVIEWS:,} reviews",
+        inline=True,
+    )
+    embed.add_field(
+        name="Standout Deals",
+        value=f"≥{config.STEAM_DEAL_MIN_DISCOUNT}% off · ≥{config.STEAM_DEAL_MIN_RATING}% · ≥{config.STEAM_DEAL_MIN_REVIEWS:,} reviews",
+        inline=True,
+    )
+    embed.add_field(name="Movies (TMDB)", value=tmdb_txt, inline=False)
+    embed.set_footer(text=f"Auto-checks every {config.COMMUNITY_FEED_CHECK_HOURS}h · Max {config.STEAM_DEAL_MAX_PER_DAY} deal/day")
+    return embed
 
 
 class PanelCog(commands.Cog):

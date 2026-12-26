@@ -1,14 +1,7 @@
-"""Curated Community Feed — high-quality Free Games (Epic & Steam), standout Deals, and Movies.
+"""Curated Community Feed — Free Games (Epic & Steam in UAH), Standout Deals,
+Activity-Aware Co-op Deals, Steam Free Weekends, Hidden-Gem Movies, Mini-Series, & In Theaters.
 
-Forum-first, zero-AI design:
-- Custom Steam & Epic Games application logo emojis (assets/stores/)
-- Natural, editorial copy from real metadata (TMDB taglines, runtime, director, streaming providers;
-  Steam Co-op/Multiplayer badges, genres, clean sentence-bounded descriptions)
-- Persistent interactive buttons (Claimed / Down to play / Want to watch / Worth it) via DynamicItem
-- On-demand /movie with a "Another pick" button to flip through curated picks
-- Strict anti-indie / anti-shovelware quality bar (automatically relaxed during holiday sales)
-- Persistent 15-day auto-delete for Free Game posts (survives restarts; never deletes while claimable)
-- Friday evening schedule for automatic Movie Picks
+Zero-AI, Forum-first design with Ukrainian (UAH ₴) Steam/Epic pricing & UA streaming providers.
 """
 
 from __future__ import annotations
@@ -34,12 +27,14 @@ log = logging.getLogger("dream_team.community_feed")
 USER_AGENT = "DreamTeamBot/1.0 (+discord; community feed)"
 _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
+# Ukrainian regional endpoints (native UAH ₴ pricing)
 EPIC_FREE_URL = (
     "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions"
-    "?locale=en-US&country=US&allowCountries=US"
+    "?locale=en-US&country=UA&allowCountries=UA"
 )
 CHEAPSHARK_DEALS_URL = "https://www.cheapshark.com/api/1.0/deals"
 STEAM_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
+STEAM_FEATURED_URL = "https://store.steampowered.com/api/featuredcategories?cc=ua&l=english"
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w780"
 
@@ -53,10 +48,19 @@ _JUNK_TITLE_RE = re.compile(
     re.I,
 )
 
+# Mega-franchise titles to skip in auto "Hidden Gem" posts (still searchable via /movie vibe:blockbuster)
+_MAINSTREAM_FRANCHISE_RE = re.compile(
+    r"\b(avengers|spider-?man|iron\s+man|thor\b|captain\s+america|guardians\s+of\s+the\s+galaxy|black\s+panther|doctor\s+strange|ant-?man|deadpool|batman|superman|joker\b|star\s+wars|fast\s+&\s+furious|fast\s+x|jurassic|transformers|avatar\b|minions|despicable\s+me|frozen\b|toy\s+story|harry\s+potter|lord\s+of\s+the\s+rings)\b",
+    re.I,
+)
+
 FEED_TAG_SPECS: dict[str, tuple[str, str]] = {
     "free": ("Free Games", "🎁"),
     "deal": ("Steam Deals", "🔥"),
+    "coop": ("Co-op Deal", "⚡"),
+    "weekend": ("Free Weekend", "🆓"),
     "movie": ("Watch at Home", "🍿"),
+    "series": ("Mini-Series", "📺"),
     "theater": ("In Theaters", "🎟️"),
 }
 
@@ -76,6 +80,16 @@ TMDB_GENRES: dict[str, int] = {
     "thriller": 53,
 }
 
+TMDB_TV_GENRES: dict[str, int] = {
+    "action": 10759,
+    "comedy": 35,
+    "crime": 80,
+    "documentary": 99,
+    "drama": 18,
+    "mystery": 9648,
+    "sci-fi": 10765,
+}
+
 REACT_SPECS: dict[str, tuple[str, str]] = {
     "claim": ("✋", "Claimed"),
     "play": ("🎮", "Down to play"),
@@ -87,12 +101,12 @@ REACT_SPECS: dict[str, tuple[str, str]] = {
 @dataclass
 class FeedCard:
     item_key: str
-    kind: str  # "free" | "deal" | "movie"
+    kind: str  # "free" | "deal" | "coop" | "weekend" | "movie" | "series" | "theater"
     title: str
     subtitle: str
     description: str
     url: str
-    store: str = ""  # "Epic Games" | "Steam"
+    store: str = ""
     steam_app_id: str | None = None
     original_price: str = ""
     original_cents: int = 0
@@ -105,15 +119,16 @@ class FeedCard:
     image_url: str | None = None
     color: int = 0x5865F2
     tag_name: str = "Free Games"
-    # Natural metadata (zero AI)
-    play_mode: str = ""  # "👥 Co-op" | "⚔️ Multiplayer" | "🎮 Solo"
-    genre_label: str = ""  # e.g. "Action, RPG"
-    tagline: str = ""  # Official TMDB movie tagline
+    play_mode: str = ""
+    genre_label: str = ""
+    tagline: str = ""
     runtime_min: int | None = None
+    episodes_label: str = ""  # e.g. "1 season · 8 eps"
     director: str = ""
     streaming: list[str] = field(default_factory=list)
     rating_ten: float | None = None
     release_year: str = ""
+    server_note: str = ""  # e.g. "Nobody on the server has played this yet"
     cta_label: str = "Claim"
     extra_url: str | None = None
     extra_label: str | None = None
@@ -129,6 +144,10 @@ def is_junk_title(title: str) -> bool:
     return bool(_JUNK_TITLE_RE.search(title or ""))
 
 
+def is_mainstream_franchise(title: str) -> bool:
+    return bool(_MAINSTREAM_FRANCHISE_RE.search(title or ""))
+
+
 def _norm_title(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
 
@@ -141,7 +160,6 @@ def _first_sentence(text: str, title: str = "", max_chars: int = 180) -> str:
         return ""
     if title and _norm_title(cleaned) == _norm_title(title):
         return ""
-    # Split on sentence boundaries
     parts = re.split(r"(?<=[.!?])\s+", cleaned)
     out = parts[0]
     if len(out) < 75 and len(parts) > 1 and len(out) + 1 + len(parts[1]) <= max_chars:
@@ -159,8 +177,24 @@ def _fmt_runtime(minutes: int | None) -> str:
     return f"{h}h {m:02d}m" if h else f"{m}m"
 
 
+def _fmt_uah(price_str: str) -> str:
+    """Normalize Steam/Epic UAH formatting to crisp '299₴' style."""
+    s = (price_str or "").strip()
+    if not s:
+        return ""
+    # Steam UA returns e.g. '699₴' or '699,00₴' or 'UAH 699.00'
+    m = re.search(r"(\d[\d\s]*)(?:[.,](\d{2}))?", s)
+    if "₴" in s or "UAH" in s.upper():
+        if m:
+            whole = re.sub(r"\s+", "", m.group(1))
+            cents = m.group(2)
+            if cents and cents != "00":
+                return f"{whole}.{cents}₴"
+            return f"{whole}₴"
+    return s
+
+
 def is_holiday_season(now: datetime | None = None) -> bool:
-    """True during major seasonal events where even indie freebies are often standout picks."""
     now = now or datetime.now(timezone.utc)
     m, d = now.month, now.day
     if (m == 12 and d >= 15) or (m == 1 and d <= 5):
@@ -175,7 +209,6 @@ def is_holiday_season(now: datetime | None = None) -> bool:
 def is_movie_night_window(
     now_utc: datetime | None = None, tz_name: str | None = None
 ) -> bool:
-    """True on Friday evening (17:00+) or Saturday (catch-up) in server local time."""
     now_utc = now_utc or datetime.now(timezone.utc)
     local = now_utc.astimezone(ZoneInfo(tz_name or config.BIRTHDAY_TIMEZONE))
     return (local.weekday() == 4 and local.hour >= 17) or local.weekday() == 5
@@ -184,7 +217,6 @@ def is_movie_night_window(
 def compute_free_delete_at(
     posted_at: datetime, ends_timestamps: list[int | None]
 ) -> datetime:
-    """Delete 15 days after posting, but never before 24h after the promo leaves the shop."""
     base = posted_at + timedelta(days=config.FREE_GAME_DELETE_DAYS)
     valid_ends = [ts for ts in ends_timestamps if ts]
     if not valid_ends:
@@ -202,7 +234,7 @@ class FeedReactButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"cfeed:(?P<action>claim|play|watch|worth):(?P<key>.+)",
 ):
-    """Persistent live-counter toggle button for Free Games, Deals, and Movies."""
+    """Persistent live-counter toggle button for Free Games, Deals, Movies, & Series."""
 
     def __init__(self, action: str, item_key: str, count: int = 0) -> None:
         emoji, _ = REACT_SPECS.get(action, ("✨", action))
@@ -240,7 +272,6 @@ class FeedReactButton(
         self.item.style = (
             discord.ButtonStyle.success if total > 0 else discord.ButtonStyle.secondary
         )
-        # Update the button on the message in-place without chat spam
         if interaction.message:
             view = discord.ui.View.from_message(interaction.message)
             for child in view.children:
@@ -265,7 +296,7 @@ class FeedReactButton(
 def parse_epic_free_games(
     payload: dict, now: datetime | None = None
 ) -> tuple[list[FeedCard], list[UpcomingFreebie]]:
-    """Extract currently active 100%-free full games AND upcoming teasers from Epic's catalog."""
+    """Extract currently active 100%-free full games AND upcoming teasers from Epic UA catalog."""
     now = now or datetime.now(timezone.utc)
     elements = (
         payload.get("data", {})
@@ -357,10 +388,8 @@ def parse_epic_free_games(
         desc = _first_sentence(item.get("description") or "", title=title, max_chars=165)
         orig_fmt = ""
         if orig_price > 0:
-            orig_fmt = (
-                price_info.get("fmtPrice", {}).get("originalPrice")
-                or f"${orig_price / 100:.2f}"
-            )
+            raw_fmt = price_info.get("fmtPrice", {}).get("originalPrice") or ""
+            orig_fmt = _fmt_uah(raw_fmt) if raw_fmt else f"{orig_price // 100}₴"
 
         cards.append(
             FeedCard(
@@ -483,20 +512,44 @@ def filter_steam_deals(
     return free_cards, deal_cards
 
 
+def _extract_ua_streaming(payload: dict) -> list[str]:
+    """Prefer Ukrainian streaming providers (UA), falling back gracefully if listed."""
+    results = (payload.get("watch/providers") or {}).get("results") or {}
+    streaming: list[str] = []
+    region_data = results.get("UA") or {}
+    for bucket in ("flatrate", "free", "ads", "rent"):
+        for p in region_data.get(bucket) or []:
+            pname = (p.get("provider_name") or "").strip()
+            if pname and pname not in streaming:
+                streaming.append(pname)
+        if streaming and bucket in ("flatrate", "free"):
+            break
+    return streaming[:3]
+
+
 def build_movie_card(
     movie: dict,
     trailer_url: str | None = None,
     *,
     theater: bool = False,
+    hidden_gem: bool = False,
 ) -> FeedCard | None:
-    """Build a natural, editorial movie card from a TMDB movie object (Watch at Home or In Theaters)."""
+    """Build a natural, editorial movie card from TMDB (Hidden Gem / Watch at Home / In Theaters)."""
     movie_id = movie.get("id")
     title = (movie.get("title") or "").strip()
     if not movie_id or not title:
         return None
+    if hidden_gem and is_mainstream_franchise(title):
+        return None
     rating = float(movie.get("vote_average") or 0)
     votes = int(movie.get("vote_count") or 0)
-    min_rating = max(6.8, config.MOVIE_MIN_RATING - 0.2) if theater else config.MOVIE_MIN_RATING
+    min_rating = (
+        7.5
+        if hidden_gem
+        else max(6.8, config.MOVIE_MIN_RATING - 0.2)
+        if theater
+        else config.MOVIE_MIN_RATING
+    )
     min_votes = min(150, config.MOVIE_MIN_VOTES) if theater else config.MOVIE_MIN_VOTES
     if rating < min_rating or votes < min_votes:
         return None
@@ -525,15 +578,7 @@ def build_movie_card(
             director = member["name"]
             break
 
-    streaming: list[str] = []
-    providers = ((movie.get("watch/providers") or {}).get("results") or {}).get("US") or {}
-    for bucket in ("flatrate", "free", "ads", "rent"):
-        for p in providers.get(bucket) or []:
-            pname = (p.get("provider_name") or "").strip()
-            if pname and pname not in streaming:
-                streaming.append(pname)
-        if streaming and bucket in ("flatrate", "free"):
-            break
+    streaming = [] if theater else _extract_ua_streaming(movie)
 
     if not trailer_url:
         for v in (movie.get("videos") or {}).get("results") or []:
@@ -546,7 +591,7 @@ def build_movie_card(
         item_key=f"tmdb-{kind}:{movie_id}",
         kind=kind,
         title=f"{title} ({year})" if year else title,
-        subtitle="In Theaters" if theater else "Watch at Home",
+        subtitle="In Theaters" if theater else ("Hidden Gem" if hidden_gem else "Watch at Home"),
         description=overview,
         url=url,
         rating_ten=rating,
@@ -556,10 +601,79 @@ def build_movie_card(
         runtime_min=runtime_min,
         genre_label=" · ".join(gnames[:3]),
         director=director,
-        streaming=[] if theater else streaming[:3],
+        streaming=streaming,
         image_url=image_url,
         color=0xA855F7 if theater else 0xF59E0B,
         tag_name="In Theaters" if theater else "Watch at Home",
+        cta_label="Details",
+        extra_url=trailer_url,
+        extra_label="Trailer" if trailer_url else None,
+    )
+
+
+def build_series_card(show: dict, trailer_url: str | None = None) -> FeedCard | None:
+    """Build a short bingeable Mini-Series card (1–2 seasons, ≤24 episodes, ≥7.8 rating, no anime)."""
+    show_id = show.get("id")
+    title = (show.get("name") or "").strip()
+    if not show_id or not title:
+        return None
+    rating = float(show.get("vote_average") or 0)
+    votes = int(show.get("vote_count") or 0)
+    if rating < 7.8 or votes < 200:
+        return None
+
+    seasons = show.get("number_of_seasons")
+    episodes = show.get("number_of_episodes")
+    if isinstance(seasons, int) and seasons > 2:
+        return None
+    if isinstance(episodes, int) and episodes > 24:
+        return None
+
+    overview = _first_sentence(show.get("overview") or "", title=title, max_chars=220)
+    if not overview:
+        return None
+
+    first_air = (show.get("first_air_date") or "").strip()
+    year = first_air[:4] if len(first_air) >= 4 else ""
+    poster = show.get("backdrop_path") or show.get("poster_path")
+    image_url = f"{TMDB_IMG_BASE}{poster}" if poster else None
+    url = f"https://www.themoviedb.org/tv/{show_id}"
+
+    tagline = (show.get("tagline") or "").strip().strip('"“”')
+    genres = show.get("genres") or []
+    gnames = [g.get("name", "") for g in genres if isinstance(g, dict) and g.get("name")]
+
+    ep_bits: list[str] = []
+    if isinstance(seasons, int) and seasons > 0:
+        ep_bits.append(f"{seasons} season{'s' if seasons != 1 else ''}")
+    if isinstance(episodes, int) and episodes > 0:
+        ep_bits.append(f"{episodes} eps")
+    ep_label = " · ".join(ep_bits)
+
+    streaming = _extract_ua_streaming(show)
+    if not trailer_url:
+        for v in (show.get("videos") or {}).get("results") or []:
+            if v.get("site") == "YouTube" and v.get("type") == "Trailer" and v.get("key"):
+                trailer_url = f"https://www.youtube.com/watch?v={v['key']}"
+                break
+
+    return FeedCard(
+        item_key=f"tmdb-series:{show_id}",
+        kind="series",
+        title=f"{title} ({year})" if year else title,
+        subtitle="Mini-Series",
+        description=overview,
+        url=url,
+        rating_ten=rating,
+        rating_count=votes,
+        release_year=year,
+        tagline=tagline,
+        episodes_label=ep_label,
+        genre_label=" · ".join(gnames[:3]),
+        streaming=streaming,
+        image_url=image_url,
+        color=0x14B8A6,
+        tag_name="Mini-Series",
         cta_label="Details",
         extra_url=trailer_url,
         extra_label="Trailer" if trailer_url else None,
@@ -585,17 +699,18 @@ def _store_emoji_str(
 def _clean_meta_line(
     card: FeedCard, store_emojis: dict[str, discord.Emoji] | None = None
 ) -> str:
-    """Airy single-line game metadata using store logo emoji + play mode + genre."""
     em_str, _ = _store_emoji_str(card.store, store_emojis)
     parts: list[str] = []
 
-    if card.kind == "free":
+    if card.kind in ("free", "weekend"):
         if em_str and card.original_price:
             parts.append(f"{em_str} ~~{card.original_price}~~")
         elif em_str:
             parts.append(em_str)
         elif card.original_price:
             parts.append(f"~~{card.original_price}~~")
+        if card.kind == "weekend":
+            parts.append("**Free Weekend**")
         if card.rating_pct and card.rating_count:
             parts.append(f"★ **{card.rating_pct}%** *({card.rating_count:,})*")
         elif card.rating_pct:
@@ -621,7 +736,7 @@ def _clean_meta_line(
     return "  ·  ".join(p for p in parts if p)
 
 
-def _format_movie_embed(card: FeedCard) -> discord.Embed:
+def _format_media_embed(card: FeedCard) -> discord.Embed:
     lines: list[str] = []
     if card.tagline:
         lines.append(f'*"{card.tagline}"*')
@@ -631,9 +746,12 @@ def _format_movie_embed(card: FeedCard) -> discord.Embed:
     stat_bits: list[str] = []
     if card.rating_ten:
         stat_bits.append(f"⭐ **{card.rating_ten:.1f}/10**")
-    rt = _fmt_runtime(card.runtime_min)
-    if rt:
-        stat_bits.append(rt)
+    if card.episodes_label:
+        stat_bits.append(card.episodes_label)
+    else:
+        rt = _fmt_runtime(card.runtime_min)
+        if rt:
+            stat_bits.append(rt)
     if card.genre_label:
         stat_bits.append(card.genre_label)
     if stat_bits:
@@ -642,16 +760,21 @@ def _format_movie_embed(card: FeedCard) -> discord.Embed:
     extra_bits: list[str] = []
     if card.kind == "theater":
         extra_bits.append("🎟️ **Now in Theaters**")
+    elif card.subtitle == "Hidden Gem":
+        extra_bits.append("💎 **Hidden Gem**")
     if card.director:
         extra_bits.append(f"Dir. **{card.director}**")
     if card.streaming:
-        extra_bits.append("Watch: **" + ", ".join(card.streaming) + "**")
+        extra_bits.append("Watch (UA): **" + ", ".join(card.streaming) + "**")
     if extra_bits:
         lines.append("  ·  ".join(extra_bits))
 
+    body = "\n\n".join(lines[:2]) + (
+        "\n\n" + "\n".join(lines[2:]) if len(lines) > 2 else ""
+    )
     embed = discord.Embed(
         title=card.title,
-        description="\n\n".join(lines[:2]) + ("\n\n" + "\n".join(lines[2:]) if len(lines) > 2 else ""),
+        description=body,
         url=card.url,
         color=card.color,
     )
@@ -666,15 +789,19 @@ def build_single_post(
     store_emojis: dict[str, discord.Emoji] | None = None,
     include_reacts: bool = True,
 ) -> tuple[str, str | None, list[discord.Embed], discord.ui.View]:
-    """Build a natural, engaging single-item post with persistent interactive buttons."""
-    if card.kind in ("movie", "theater"):
-        embed = _format_movie_embed(card)
+    """Build a natural, engaging single-item post with only essential buttons."""
+    if card.kind in ("movie", "series", "theater"):
+        embed = _format_media_embed(card)
     else:
         meta = _clean_meta_line(card, store_emojis)
-        body = f"{meta}\n\n{card.description}" if card.description else meta
+        blocks = [meta]
+        if card.server_note:
+            blocks.append(f"⚡ {card.server_note}")
+        if card.description:
+            blocks.append(card.description)
         embed = discord.Embed(
             title=card.title,
-            description=body,
+            description="\n\n".join(blocks),
             url=card.url,
             color=card.color,
         )
@@ -688,32 +815,44 @@ def build_single_post(
 
     _, em_obj = _store_emoji_str(card.store, store_emojis)
     view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label=card.cta_label,
-            url=card.url,
-            emoji=em_obj,
-            style=discord.ButtonStyle.link,
-        )
-    )
-    if card.extra_url and card.extra_label:
-        view.add_item(
-            discord.ui.Button(
-                label=card.extra_label, url=card.extra_url, style=discord.ButtonStyle.link
-            )
-        )
 
-    if include_reacts:
-        if card.kind in ("movie", "theater"):
+    if card.kind in ("movie", "series", "theater"):
+        if card.extra_url and card.extra_label:
+            view.add_item(
+                discord.ui.Button(
+                    label=card.extra_label, url=card.extra_url, style=discord.ButtonStyle.link
+                )
+            )
+        if include_reacts:
             view.add_item(FeedReactButton("watch", card.item_key))
             view.add_item(FeedReactButton("worth", card.item_key))
-        else:
+    elif card.kind == "free":
+        view.add_item(
+            discord.ui.Button(
+                label="Claim", url=card.url, emoji=em_obj, style=discord.ButtonStyle.link
+            )
+        )
+        if include_reacts:
             view.add_item(FeedReactButton("claim", card.item_key))
             if "Co-op" in card.play_mode or "Multiplayer" in card.play_mode:
                 view.add_item(FeedReactButton("play", card.item_key))
+    elif card.kind == "weekend":
+        view.add_item(
+            discord.ui.Button(
+                label="Play Free", url=card.url, emoji=em_obj, style=discord.ButtonStyle.link
+            )
+        )
+        if include_reacts:
+            view.add_item(FeedReactButton("play", card.item_key))
+    else:
+        # Deal / Co-op Deal: title is already clickable, keep ONLY essential reaction buttons!
+        if include_reacts:
+            view.add_item(FeedReactButton("worth", card.item_key))
+            if card.kind == "coop" or "Co-op" in card.play_mode or "Multiplayer" in card.play_mode:
+                view.add_item(FeedReactButton("play", card.item_key))
 
-    if card.kind == "deal":
-        thread_title = f"{card.title} (-{card.discount_pct}%)"
+    if card.kind in ("deal", "coop"):
+        thread_title = f"{card.title} ({card.sale_price} · -{card.discount_pct}%)"
     else:
         thread_title = card.title
     return thread_title[:100], None, [embed], view
@@ -726,7 +865,7 @@ def build_showcase_list_post(
     now: datetime | None = None,
     store_emojis: dict[str, discord.Emoji] | None = None,
 ) -> tuple[str, str | None, list[discord.Embed], discord.ui.View]:
-    """Build a clean multi-game showcase: 1 visual card per game + logo link buttons + Claimed counter."""
+    """Clean multi-game showcase: 1 visual card per game (titles are clickable), ONLY essential buttons."""
     if len(cards) == 1:
         return build_single_post(cards[0], upcoming=upcoming, store_emojis=store_emojis)
 
@@ -737,8 +876,6 @@ def build_showcase_list_post(
     color = 0x22C55E if is_free else 0x38BDF8
 
     embeds: list[discord.Embed] = []
-    view = discord.ui.View(timeout=None)
-
     for c in shown:
         meta = _clean_meta_line(c, store_emojis)
         desc = f"{meta}\n\n{c.description}" if c.description else meta
@@ -752,21 +889,13 @@ def build_showcase_list_post(
             card_embed.set_image(url=c.image_url)
         embeds.append(card_embed)
 
-        _, em_obj = _store_emoji_str(c.store, store_emojis)
-        btn_label = c.title if len(c.title) <= 32 else c.title[:31].rstrip() + "…"
-        view.add_item(
-            discord.ui.Button(
-                label=btn_label,
-                url=c.url,
-                emoji=em_obj,
-                style=discord.ButtonStyle.link,
-                row=0,
-            )
-        )
-
-    # Row 1: community reaction counter for the bundle
+    # No redundant per-game link buttons (titles already link to Steam/Epic!) — essential buttons only
+    view = discord.ui.View(timeout=None)
     bundle_key = f"bundle:{kind}:{shown[0].item_key}"
-    view.add_item(FeedReactButton("claim", bundle_key))
+    if is_free:
+        view.add_item(FeedReactButton("claim", bundle_key))
+    else:
+        view.add_item(FeedReactButton("worth", bundle_key))
     if any("Co-op" in c.play_mode or "Multiplayer" in c.play_mode for c in shown):
         view.add_item(FeedReactButton("play", bundle_key))
 
@@ -781,22 +910,18 @@ def build_showcase_list_post(
     return thread_title[:100], None, embeds, view
 
 
-class MovieRollView(discord.ui.View):
-    """Interactive /movie reply with 'Another pick' reroll + persistent reaction buttons."""
+class MediaRollView(discord.ui.View):
+    """Interactive /movie or /series reply with 'Another pick' reroll + persistent reaction buttons."""
 
-    def __init__(self, cog: CommunityFeedCog, movies: list[FeedCard], idx: int = 0) -> None:
+    def __init__(self, items: list[FeedCard], idx: int = 0) -> None:
         super().__init__(timeout=600)
-        self.cog = cog
-        self.movies = movies
+        self.items = items
         self.idx = idx
         self._build_items()
 
     def _build_items(self) -> None:
         self.clear_items()
-        card = self.movies[self.idx]
-        self.add_item(
-            discord.ui.Button(label="Details", url=card.url, style=discord.ButtonStyle.link)
-        )
+        card = self.items[self.idx]
         if card.extra_url and card.extra_label:
             self.add_item(
                 discord.ui.Button(
@@ -805,7 +930,7 @@ class MovieRollView(discord.ui.View):
             )
         self.add_item(FeedReactButton("watch", card.item_key))
         self.add_item(FeedReactButton("worth", card.item_key))
-        if len(self.movies) > 1:
+        if len(self.items) > 1:
             reroll = discord.ui.Button(
                 label="Another pick",
                 emoji="🎲",
@@ -814,10 +939,10 @@ class MovieRollView(discord.ui.View):
             )
 
             async def on_reroll(inter: discord.Interaction) -> None:
-                self.idx = (self.idx + 1) % len(self.movies)
+                self.idx = (self.idx + 1) % len(self.items)
                 self._build_items()
                 await inter.response.edit_message(
-                    embed=_format_movie_embed(self.movies[self.idx]),
+                    embed=_format_media_embed(self.items[self.idx]),
                     view=self,
                 )
 
@@ -826,11 +951,11 @@ class MovieRollView(discord.ui.View):
 
 
 class CommunityFeedCog(commands.Cog):
-    """Curated high-quality Free Games (Epic & Steam), standout Steam Deals, and Movies."""
+    """Curated Free Games, UAH Steam Deals, Activity-Aware Co-op Deals, Free Weekends, Movies & Mini-Series."""
 
     feed_group = app_commands.Group(
         name="feed",
-        description="Configure the curated Free Games, Deals & Movies feed",
+        description="Configure the curated Free Games, Deals, Movies & Series feed",
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
@@ -861,7 +986,6 @@ class CommunityFeedCog(commands.Cog):
             await self._session.close()
 
     async def _ensure_store_emojis(self) -> dict[str, discord.Emoji]:
-        """Load or upload Steam & Epic Games application emojis once."""
         if len(self._store_emojis) == len(STORE_EMOJI_FILES):
             return self._store_emojis
         try:
@@ -886,15 +1010,15 @@ class CommunityFeedCog(commands.Cog):
                 log.warning("Could not upload application emoji :%s:: %s", ename, exc)
         return self._store_emojis
 
-    # --- Data fetchers & natural metadata enrichment ---
+    # --- Steam UA metadata + UAH pricing ---
 
     async def _fetch_steam_meta(self, app_id: str) -> dict:
-        """Fetch Steam genres, Co-op/Multiplayer categories, and short_description in one call."""
+        """Fetch Steam genres, Co-op/Multiplayer categories, short_description, AND real UAH (cc=ua) prices."""
         http = await self._http()
         try:
             async with http.get(
                 STEAM_APPDETAILS_URL,
-                params={"appids": app_id, "l": "english"},
+                params={"appids": app_id, "cc": "ua", "l": "english"},
             ) as resp:
                 if resp.status != 200:
                     return {}
@@ -918,11 +1042,16 @@ class CommunityFeedCog(commands.Cog):
             else:
                 mode = ""
             non_indie_genres = [g for g in genres if g.lower() != "indie"]
+            po = info.get("price_overview") or {}
             return {
                 "is_indie": any(g.lower() == "indie" for g in genres),
                 "genre_label": ", ".join((non_indie_genres or genres)[:2]),
                 "play_mode": mode,
                 "short_description": info.get("short_description") or "",
+                "uah_initial": _fmt_uah(po.get("initial_formatted") or ""),
+                "uah_final": _fmt_uah(po.get("final_formatted") or ""),
+                "uah_discount": int(po.get("discount_percent") or 0),
+                "is_free": bool(info.get("is_free")),
             }
         except Exception:
             return {}
@@ -967,6 +1096,16 @@ class CommunityFeedCog(commands.Cog):
             card.description = _first_sentence(
                 meta["short_description"], title=card.title, max_chars=160
             )
+        # Apply real Ukrainian UAH (₴) pricing from Steam UA!
+        if card.store == "Steam":
+            if meta.get("uah_initial"):
+                card.original_price = meta["uah_initial"]
+            elif meta.get("uah_final") and card.kind in ("free", "weekend"):
+                card.original_price = meta["uah_final"]
+            if card.kind in ("deal", "coop") and meta.get("uah_final"):
+                card.sale_price = meta["uah_final"]
+            if card.kind in ("deal", "coop") and meta.get("uah_discount"):
+                card.discount_pct = meta["uah_discount"]
         return meta
 
     async def fetch_epic_free(self) -> tuple[list[FeedCard], list[UpcomingFreebie]]:
@@ -1028,7 +1167,7 @@ class CommunityFeedCog(commands.Cog):
                     "sortBy": "DealRating",
                     "AAA": "1",
                     "onSale": "1",
-                    "pageSize": "30",
+                    "pageSize": "35",
                 },
             ) as resp:
                 if resp.status == 200:
@@ -1050,12 +1189,109 @@ class CommunityFeedCog(commands.Cog):
                 continue
             kept_free.append(c)
 
-        # Enrich top 5 standout deals with Co-op/Multiplayer + Genre + 1-sentence hook
-        top_deals = deal_cards[:5]
+        top_deals = deal_cards[:8]
         for c in top_deals:
             await self._enrich_game_card(c)
 
         return kept_free, top_deals
+
+    async def fetch_activity_aware_coop_deals(
+        self, guild: discord.Guild
+    ) -> list[FeedCard]:
+        """Find standout Steam Co-op/Multiplayer deals in UAH where 0–2 server members have played it."""
+        _, deals = await self.fetch_steam_curated()
+        picks: list[FeedCard] = []
+        for c in deals:
+            if "Co-op" not in c.play_mode and "Multiplayer" not in c.play_mode:
+                continue
+            player_ids = self.bot.db.list_guild_players_for_game(guild.id, c.title)
+            if len(player_ids) >= 3:
+                # Server already owns/plays this game — skip!
+                continue
+            coop_card = FeedCard(
+                item_key=f"coop-deal:{c.steam_app_id}:{c.sale_price}",
+                kind="coop",
+                title=c.title,
+                subtitle="Co-op Deal",
+                description=c.description,
+                url=c.url,
+                store="Steam",
+                steam_app_id=c.steam_app_id,
+                original_price=c.original_price,
+                sale_price=c.sale_price,
+                discount_pct=c.discount_pct,
+                rating_pct=c.rating_pct,
+                rating_count=c.rating_count,
+                rating_text=c.rating_text,
+                image_url=c.image_url,
+                color=0xEAB308,
+                tag_name="Co-op Deal",
+                play_mode=c.play_mode,
+                genre_label=c.genre_label,
+                cta_label="View",
+            )
+            if len(player_ids) == 0:
+                coop_card.server_note = "Nobody on the server has played this yet — fresh squad pick!"
+            else:
+                names = []
+                for uid in player_ids[:2]:
+                    m = guild.get_member(uid)
+                    names.append(m.display_name if m else "1 friend")
+                who = " & ".join(names)
+                coop_card.server_note = f"Only **{who}** played this — grab it and squad up!"
+            picks.append(coop_card)
+        return picks
+
+    async def fetch_steam_free_weekends(self) -> list[FeedCard]:
+        """Detect active Steam Free Weekends from Steam's featured spotlights (UA store)."""
+        http = await self._http()
+        try:
+            async with http.get(STEAM_FEATURED_URL) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+        except Exception as exc:
+            log.warning("Steam featured fetch failed: %s", exc)
+            return []
+
+        cards: list[FeedCard] = []
+        seen: set[str] = set()
+        for bucket in data.values():
+            if not isinstance(bucket, dict):
+                continue
+            for item in bucket.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                name = (item.get("name") or "").strip()
+                body = (item.get("body") or "").lower()
+                header = (item.get("header_image") or "").strip()
+                url = (item.get("url") or "").strip()
+                if "free weekend" not in body and "play for free" not in body and "free to play until" not in body:
+                    continue
+                m = re.search(r"/app/(\d+)", url)
+                app_id = m.group(1) if m else str(item.get("id") or "")
+                if not app_id or app_id in seen or not name:
+                    continue
+                seen.add(app_id)
+                card = FeedCard(
+                    item_key=f"steam-weekend:{app_id}:{datetime.now(timezone.utc).strftime('%Y-%W')}",
+                    kind="weekend",
+                    title=name,
+                    subtitle="Steam Free Weekend",
+                    description="",
+                    url=f"https://store.steampowered.com/app/{app_id}/",
+                    store="Steam",
+                    steam_app_id=app_id,
+                    image_url=header or f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg",
+                    color=0x06B6D4,
+                    tag_name="Free Weekend",
+                    cta_label="Play Free",
+                )
+                await self._enrich_game_card(card)
+                cards.append(card)
+        return cards
+
+    # --- TMDB Movies (Hidden Gems / Vibes / Like / In Theaters) & Mini-Series ---
 
     def _tmdb_auth(self) -> tuple[dict[str, str], dict[str, str]] | None:
         if config.TMDB_READ_TOKEN:
@@ -1064,7 +1300,7 @@ class CommunityFeedCog(commands.Cog):
             return {}, {"api_key": config.TMDB_API_KEY}
         return None
 
-    async def _fetch_tmdb_movie_details(self, movie_id: int) -> dict | None:
+    async def _fetch_tmdb_details(self, media_type: str, item_id: int) -> dict | None:
         auth = self._tmdb_auth()
         if not auth:
             return None
@@ -1072,7 +1308,7 @@ class CommunityFeedCog(commands.Cog):
         http = await self._http()
         try:
             async with http.get(
-                f"{TMDB_API_BASE}/movie/{movie_id}",
+                f"{TMDB_API_BASE}/{media_type}/{item_id}",
                 params={
                     **base_params,
                     "language": "en-US",
@@ -1086,53 +1322,134 @@ class CommunityFeedCog(commands.Cog):
         except Exception:
             return None
 
+    async def fetch_movies_like(self, query: str, limit: int = 10) -> tuple[str | None, list[FeedCard]]:
+        """Find high-rated similar movies via TMDB search + /recommendations."""
+        auth = self._tmdb_auth()
+        if not auth:
+            return None, []
+        headers, base_params = auth
+        http = await self._http()
+        try:
+            async with http.get(
+                f"{TMDB_API_BASE}/search/movie",
+                params={**base_params, "language": "en-US", "query": query, "include_adult": "false"},
+                headers=headers,
+            ) as resp:
+                if resp.status != 200:
+                    return None, []
+                sdata = await resp.json()
+            hits = sdata.get("results") or []
+            if not hits:
+                return None, []
+            seed = hits[0]
+            seed_id = int(seed["id"])
+            seed_title = (seed.get("title") or query).strip()
+            async with http.get(
+                f"{TMDB_API_BASE}/movie/{seed_id}/recommendations",
+                params={**base_params, "language": "en-US", "page": "1"},
+                headers=headers,
+            ) as resp:
+                if resp.status != 200:
+                    return seed_title, []
+                rdata = await resp.json()
+        except Exception as exc:
+            log.warning("TMDB recommendations failed for %s: %s", query, exc)
+            return None, []
+
+        cards: list[FeedCard] = []
+        for m in (rdata.get("results") or [])[: limit + 6]:
+            if len(cards) >= limit:
+                break
+            mid = m.get("id")
+            full = await self._fetch_tmdb_details("movie", int(mid)) if mid else None
+            card = build_movie_card(full or m, hidden_gem=False)
+            if card:
+                cards.append(card)
+        return seed_title, cards
+
     async def fetch_curated_movies(
         self,
         genre_id: int | None = None,
         limit: int = 8,
         *,
-        theater: bool = False,
+        vibe: str = "gem",
     ) -> list[FeedCard]:
-        """Fetch curated movies: watch-at-home streaming/digital (default) OR currently in theaters."""
+        """Fetch curated movies by vibe: gem | classic | mindbender | recent | theater | blockbuster."""
         auth = self._tmdb_auth()
         if not auth:
             return []
         headers, base_params = auth
         http = await self._http()
         now = datetime.now(timezone.utc)
+        is_theater = vibe == "theater"
+        is_gem = vibe in ("gem", "classic", "mindbender")
 
-        if theater:
-            since = (now - timedelta(days=60)).strftime("%Y-%m-%d")
-            until = now.strftime("%Y-%m-%d")
-            params: dict[str, str] = {
-                **base_params,
-                "language": "en-US",
-                "region": "US",
-                "sort_by": "popularity.desc",
-                "include_adult": "false",
-                "with_release_type": "3",  # Theatrical
-                "release_date.gte": since,
-                "release_date.lte": until,
-                "vote_count.gte": str(min(150, config.MOVIE_MIN_VOTES)),
-                "vote_average.gte": str(max(6.8, config.MOVIE_MIN_RATING - 0.2)),
-            }
-        else:
-            # Watch at home NOW: streaming subscription / free / digital release (NOT theater-only!)
-            since = (now - timedelta(days=240)).strftime("%Y-%m-%d")
-            params = {
-                **base_params,
-                "language": "en-US",
-                "watch_region": "US",
-                "with_watch_monetization_types": "flatrate|free|ads|rent",
-                "with_release_type": "4|5",  # Digital / Physical home release
-                "sort_by": "popularity.desc",
-                "include_adult": "false",
-                "primary_release_date.gte": since,
-                "vote_count.gte": str(config.MOVIE_MIN_VOTES),
-                "vote_average.gte": str(config.MOVIE_MIN_RATING),
-            }
+        page = str(random.randint(1, 3)) if is_gem else "1"
+        params: dict[str, str] = {
+            **base_params,
+            "language": "en-US",
+            "include_adult": "false",
+            "without_genres": "16",  # keep anime/kids animation out unless explicitly asked
+            "page": page,
+        }
         if genre_id:
             params["with_genres"] = str(genre_id)
+            params.pop("without_genres", None)
+
+        if vibe == "theater":
+            params.update({
+                "region": "UA",
+                "sort_by": "popularity.desc",
+                "with_release_type": "3",
+                "release_date.gte": (now - timedelta(days=60)).strftime("%Y-%m-%d"),
+                "release_date.lte": now.strftime("%Y-%m-%d"),
+                "vote_count.gte": "150",
+                "vote_average.gte": "6.8",
+            })
+        elif vibe == "gem":
+            # Acclaimed, non-mainstream hidden gems (400–6500 votes, ≥7.5 rating, 2005–present)
+            params.update({
+                "sort_by": "vote_average.desc",
+                "primary_release_date.gte": "2005-01-01",
+                "primary_release_date.lte": (now - timedelta(days=60)).strftime("%Y-%m-%d"),
+                "vote_count.gte": "400",
+                "vote_count.lte": "6500",
+                "vote_average.gte": "7.5",
+            })
+        elif vibe == "classic":
+            # Forgotten greats (1992–2015, ≥7.6, 500–7000 votes)
+            params.update({
+                "sort_by": "vote_average.desc",
+                "primary_release_date.gte": "1992-01-01",
+                "primary_release_date.lte": "2015-12-31",
+                "vote_count.gte": "500",
+                "vote_count.lte": "7000",
+                "vote_average.gte": "7.6",
+            })
+        elif vibe == "mindbender":
+            params.update({
+                "sort_by": "vote_average.desc",
+                "with_genres": str(genre_id or "9648|53|878"),
+                "primary_release_date.gte": "2000-01-01",
+                "vote_count.gte": "400",
+                "vote_count.lte": "9000",
+                "vote_average.gte": "7.5",
+            })
+        elif vibe == "recent":
+            params.update({
+                "sort_by": "popularity.desc",
+                "primary_release_date.gte": (now - timedelta(days=365)).strftime("%Y-%m-%d"),
+                "primary_release_date.lte": (now - timedelta(days=45)).strftime("%Y-%m-%d"),
+                "vote_count.gte": "300",
+                "vote_average.gte": "7.2",
+            })
+        else:  # blockbuster
+            params.update({
+                "sort_by": "popularity.desc",
+                "vote_count.gte": "3000",
+                "vote_average.gte": "7.2",
+            })
+
         try:
             async with http.get(
                 f"{TMDB_API_BASE}/discover/movie", params=params, headers=headers
@@ -1141,22 +1458,66 @@ class CommunityFeedCog(commands.Cog):
                     return []
                 data = await resp.json()
         except Exception as exc:
-            log.warning("TMDB discover (%s) failed: %s", "theater" if theater else "home", exc)
+            log.warning("TMDB discover (%s) failed: %s", vibe, exc)
             return []
 
+        results = list(data.get("results") or [])
+        if is_gem:
+            random.shuffle(results)
         cards: list[FeedCard] = []
-        for m in (data.get("results") or [])[: limit + 4]:
+        for m in results[: limit + 6]:
             if len(cards) >= limit:
                 break
             mid = m.get("id")
-            full = await self._fetch_tmdb_movie_details(int(mid)) if mid else None
-            card = build_movie_card(full or m, theater=theater)
-            if not card:
-                continue
-            # For Watch at Home, prefer movies with confirmed home streaming/digital providers
-            if not theater and full and not card.streaming:
-                continue
-            cards.append(card)
+            full = await self._fetch_tmdb_details("movie", int(mid)) if mid else None
+            card = build_movie_card(full or m, theater=is_theater, hidden_gem=is_gem)
+            if card:
+                cards.append(card)
+        return cards
+
+    async def fetch_curated_series(
+        self, genre_id: int | None = None, limit: int = 8
+    ) -> list[FeedCard]:
+        """Fetch tight, bingeable 1–2 season Mini-Series (≥7.8 rating, no anime)."""
+        auth = self._tmdb_auth()
+        if not auth:
+            return []
+        headers, base_params = auth
+        http = await self._http()
+        params: dict[str, str] = {
+            **base_params,
+            "language": "en-US",
+            "sort_by": "vote_average.desc",
+            "without_genres": "16,10762,10764,10767",  # no anime/kids/reality/talk
+            "vote_count.gte": "300",
+            "vote_average.gte": "7.9",
+            "first_air_date.gte": "2014-01-01",
+            "page": str(random.randint(1, 3)),
+        }
+        if genre_id:
+            params["with_genres"] = str(genre_id)
+        try:
+            async with http.get(
+                f"{TMDB_API_BASE}/discover/tv", params=params, headers=headers
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+        except Exception as exc:
+            log.warning("TMDB discover tv failed: %s", exc)
+            return []
+
+        results = list(data.get("results") or [])
+        random.shuffle(results)
+        cards: list[FeedCard] = []
+        for s in results[: limit + 10]:
+            if len(cards) >= limit:
+                break
+            sid = s.get("id")
+            full = await self._fetch_tmdb_details("tv", int(sid)) if sid else None
+            card = build_series_card(full or s)
+            if card:
+                cards.append(card)
         return cards
 
     # --- Forum / Text posting & 15-day auto-cleanup ---
@@ -1256,7 +1617,7 @@ class CommunityFeedCog(commands.Cog):
         db = self.bot.db
         now = datetime.now(timezone.utc)
 
-        # 1) Free Games (Epic Games + Steam) — auto-deletes after 15d (never while claimable)
+        # 1) Free Games (Epic + Steam in UAH) — auto-deletes after 15d (never while claimable)
         if only_kind in ("all", "free"):
             epic_free, upcoming = await self.fetch_epic_free()
             steam_free, _ = await self.fetch_steam_curated()
@@ -1284,7 +1645,7 @@ class CommunityFeedCog(commands.Cog):
                         )
                     posted += len(shown)
 
-        # 2) Standout Steam Deals
+        # 2) Standout Steam Deals (in UAH, clean buttons only)
         if only_kind in ("all", "deals"):
             recent_deals = db.count_community_feed_recent(guild_id, "deal", hours=24)
             if manual or only_kind == "deals" or recent_deals < config.STEAM_DEAL_MAX_PER_DAY:
@@ -1314,7 +1675,54 @@ class CommunityFeedCog(commands.Cog):
                             )
                         posted += len(new_deals)
 
-        # 3) Watch at Home Movie Pick (streaming/digital — auto-posts Friday evening; manual anytime!)
+        # 3) Activity-Aware Co-op Deal Spotlight (only if 0–2 server members played it!)
+        if only_kind in ("all", "coop"):
+            recent_coop = db.count_community_feed_recent(guild_id, "coop", hours=72)
+            if manual or only_kind == "coop" or recent_coop == 0:
+                coop_picks = await self.fetch_activity_aware_coop_deals(guild)
+                for card in coop_picks:
+                    if await self._is_already_live(guild, channel, card.item_key):
+                        continue
+                    title, content, embeds, view = build_single_post(card, store_emojis=emojis)
+                    ok, tid = await self._send_showcase(
+                        channel, "coop", title, content, embeds, view
+                    )
+                    if ok:
+                        db.mark_community_feed_posted(
+                            guild_id,
+                            card.item_key,
+                            card.kind,
+                            card.title,
+                            thread_id=tid,
+                            channel_id=channel.id,
+                        )
+                        posted += 1
+                        break
+
+        # 4) Steam Free Weekends
+        if only_kind in ("all", "weekend"):
+            weekends = await self.fetch_steam_free_weekends()
+            for card in weekends:
+                if await self._is_already_live(guild, channel, card.item_key):
+                    continue
+                title, content, embeds, view = build_single_post(card, store_emojis=emojis)
+                ok, tid = await self._send_showcase(
+                    channel, "weekend", title, content, embeds, view
+                )
+                if ok:
+                    del_at = (now + timedelta(days=5)).isoformat()
+                    db.mark_community_feed_posted(
+                        guild_id,
+                        card.item_key,
+                        card.kind,
+                        card.title,
+                        thread_id=tid,
+                        channel_id=channel.id,
+                        delete_after_at=del_at,
+                    )
+                    posted += 1
+
+        # 5) Hidden Gem Movie (Watch at Home — Friday evenings auto, manual anytime)
         if only_kind in ("all", "movies") and self._tmdb_auth():
             allow_auto = is_movie_night_window(now)
             interval_hours = config.MOVIE_POST_INTERVAL_DAYS * 24
@@ -1322,7 +1730,7 @@ class CommunityFeedCog(commands.Cog):
                 guild_id, "movie", hours=interval_hours
             )
             if manual or only_kind == "movies" or (allow_auto and recent_movies == 0):
-                movies = await self.fetch_curated_movies(limit=10, theater=False)
+                movies = await self.fetch_curated_movies(limit=10, vibe="gem")
                 for card in movies:
                     if await self._is_already_live(guild, channel, card.item_key):
                         continue
@@ -1342,14 +1750,39 @@ class CommunityFeedCog(commands.Cog):
                         posted += 1
                         break
 
-        # 4) In Theaters Movie Pick (separate cinema category — auto-posts 1/week on weekend; manual anytime!)
+        # 6) Short Binge / Mini-Series Pick (1–2 seasons, ≤24 eps)
+        if only_kind in ("all", "series") and self._tmdb_auth():
+            allow_auto = is_movie_night_window(now)
+            recent_series = db.count_community_feed_recent(guild_id, "series", hours=7 * 24)
+            if manual or only_kind == "series" or (allow_auto and recent_series == 0):
+                shows = await self.fetch_curated_series(limit=8)
+                for card in shows:
+                    if await self._is_already_live(guild, channel, card.item_key):
+                        continue
+                    title, content, embeds, view = build_single_post(card, store_emojis=emojis)
+                    ok, tid = await self._send_showcase(
+                        channel, "series", title, content, embeds, view
+                    )
+                    if ok:
+                        db.mark_community_feed_posted(
+                            guild_id,
+                            card.item_key,
+                            card.kind,
+                            card.title,
+                            thread_id=tid,
+                            channel_id=channel.id,
+                        )
+                        posted += 1
+                        break
+
+        # 7) In Theaters Movie Pick
         if only_kind in ("all", "theater") and self._tmdb_auth():
             allow_auto = is_movie_night_window(now)
             recent_theater = db.count_community_feed_recent(
                 guild_id, "theater", hours=7 * 24
             )
             if manual or only_kind == "theater" or (allow_auto and recent_theater == 0):
-                theater_movies = await self.fetch_curated_movies(limit=10, theater=True)
+                theater_movies = await self.fetch_curated_movies(limit=10, vibe="theater")
                 for card in theater_movies:
                     if await self._is_already_live(guild, channel, card.item_key):
                         continue
@@ -1382,7 +1815,7 @@ class CommunityFeedCog(commands.Cog):
 
     @tasks.loop(minutes=30)
     async def cleanup_loop(self) -> None:
-        """Delete expired Free Game posts after 15 days (persisted across restarts)."""
+        """Delete expired Free Game & Free Weekend posts (persisted across restarts)."""
         await self.bot.wait_until_ready()
         now_iso = datetime.now(timezone.utc).isoformat()
         due = self.bot.db.list_community_feed_due_to_delete(now_iso)
@@ -1422,7 +1855,7 @@ class CommunityFeedCog(commands.Cog):
 
     @feed_group.command(
         name="channel",
-        description="Set the forum or text channel for curated free games, deals, and movies",
+        description="Set the forum or text channel for curated free games, deals, movies & series",
     )
     @app_commands.describe(channel="Forum or Text channel to post curated picks into")
     async def feed_channel(
@@ -1433,16 +1866,8 @@ class CommunityFeedCog(commands.Cog):
         if not interaction.guild:
             return
         self.bot.db.set_community_feed_channel(interaction.guild.id, channel.id)
-        tmdb_note = (
-            "Movies: **enabled** (auto-posts Friday evenings + `/movie` anytime)."
-            if self._tmdb_auth()
-            else "Movies: add `TMDB_API_KEY` or `TMDB_READ_TOKEN` to `.env`."
-        )
         await interaction.response.send_message(
-            f"Curated feed channel set to {channel.mention}.\n"
-            f"Monitors **Epic Games** & **Steam** every **{config.COMMUNITY_FEED_CHECK_HOURS}h** · "
-            f"Free game posts auto-delete after **{config.FREE_GAME_DELETE_DAYS} days**.\n"
-            f"{tmdb_note}",
+            f"Curated feed channel set to {channel.mention} (UAH ₴ pricing, UA streaming).",
             ephemeral=True,
         )
 
@@ -1461,7 +1886,7 @@ class CommunityFeedCog(commands.Cog):
             return
         ch_id = self.bot.db.get_community_feed_channel(interaction.guild.id)
         ch_txt = f"<#{ch_id}>" if ch_id else "Not configured (use `/panel` or `/feed channel`)"
-        tmdb_txt = "Configured (Friday evening drops)" if self._tmdb_auth() else "Missing `TMDB_API_KEY` / `TMDB_READ_TOKEN`"
+        tmdb_txt = "Configured (UA region)" if self._tmdb_auth() else "Missing `TMDB_API_KEY` / `TMDB_READ_TOKEN`"
         season_txt = (
             "Holiday Season (indie filter relaxed)"
             if is_holiday_season()
@@ -1470,9 +1895,10 @@ class CommunityFeedCog(commands.Cog):
         await interaction.response.send_message(
             f"**Community Feed Status**\n"
             f"- Channel: {ch_txt}\n"
+            f"- Pricing & Streaming: **Ukraine (UAH ₴ / UA)**\n"
             f"- Filter mode: **{season_txt}**\n"
             f"- Auto-delete freebies: **{config.FREE_GAME_DELETE_DAYS} days** (never while still in shop)\n"
-            f"- Movies (TMDB): {tmdb_txt} (≥{config.MOVIE_MIN_RATING}/10, ≥{config.MOVIE_MIN_VOTES} votes)",
+            f"- Movies & Mini-Series (TMDB): {tmdb_txt}",
             ephemeral=True,
         )
 
@@ -1481,8 +1907,11 @@ class CommunityFeedCog(commands.Cog):
         kind=[
             app_commands.Choice(name="All categories", value="all"),
             app_commands.Choice(name="Free Games (Epic + Steam)", value="free"),
-            app_commands.Choice(name="Standout Steam Deals", value="deals"),
-            app_commands.Choice(name="Watch at Home Movie", value="movies"),
+            app_commands.Choice(name="Steam Deals (UAH)", value="deals"),
+            app_commands.Choice(name="Co-op Deal Spotlight", value="coop"),
+            app_commands.Choice(name="Steam Free Weekend", value="weekend"),
+            app_commands.Choice(name="Hidden Gem Movie", value="movies"),
+            app_commands.Choice(name="Mini-Series Pick", value="series"),
             app_commands.Choice(name="In Theaters Movie", value="theater"),
         ]
     )
@@ -1511,7 +1940,7 @@ class CommunityFeedCog(commands.Cog):
 
     @app_commands.command(
         name="deals",
-        description="Show the best curated free games (Epic & Steam) & standout deals right now",
+        description="Show curated Free Games & standout Steam Deals in UAH right now",
     )
     async def deals_cmd(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -1536,20 +1965,31 @@ class CommunityFeedCog(commands.Cog):
         )
 
     @app_commands.command(
-        name="movie", description="Get a curated high-rated movie to watch at home or in theaters"
+        name="movie",
+        description="Find a hidden gem, forgotten classic, theater release, or movie like one you loved",
+    )
+    @app_commands.describe(
+        vibe="Pick a vibe (defaults to Hidden Gems you probably haven't seen)",
+        genre="Optional genre filter",
+        like="Optional: type a movie you loved (e.g. 'Interstellar' or 'Parasite')",
     )
     @app_commands.choices(
-        where=[
-            app_commands.Choice(name="Watch at Home (Streaming / Digital)", value="home"),
-            app_commands.Choice(name="In Theaters Now", value="theater"),
+        vibe=[
+            app_commands.Choice(name="💎 Hidden Gem (underrated)", value="gem"),
+            app_commands.Choice(name="🕰️ Forgotten Classic (1992–2015)", value="classic"),
+            app_commands.Choice(name="🧠 Mind-Bender / Thriller", value="mindbender"),
+            app_commands.Choice(name="🔥 Recent Release", value="recent"),
+            app_commands.Choice(name="🎟️ In Theaters Now", value="theater"),
+            app_commands.Choice(name="💥 Popcorn / Blockbuster", value="blockbuster"),
         ],
         genre=[app_commands.Choice(name=k.title(), value=k) for k in TMDB_GENRES],
     )
     async def movie_cmd(
         self,
         interaction: discord.Interaction,
-        where: str = "home",
+        vibe: str = "gem",
         genre: str | None = None,
+        like: str | None = None,
     ) -> None:
         if not self._tmdb_auth():
             await interaction.response.send_message(
@@ -1558,15 +1998,55 @@ class CommunityFeedCog(commands.Cog):
             )
             return
         await interaction.response.defer()
-        genre_id = TMDB_GENRES.get(genre) if genre else None
-        movies = await self.fetch_curated_movies(
-            genre_id=genre_id, limit=12, theater=(where == "theater")
+        header: str | None = None
+        if like and like.strip():
+            seed_title, movies = await self.fetch_movies_like(like.strip(), limit=12)
+            if not movies:
+                await interaction.followup.send(
+                    f"Couldn't find high-rated recommendations similar to **{like.strip()}**."
+                )
+                return
+            header = f"🎬 Because you liked **{seed_title}**:"
+        else:
+            genre_id = TMDB_GENRES.get(genre) if genre else None
+            movies = await self.fetch_curated_movies(
+                genre_id=genre_id, limit=12, vibe=vibe
+            )
+            if not movies:
+                await interaction.followup.send(
+                    "Couldn't find a movie matching that filter right now."
+                )
+                return
+            random.shuffle(movies)
+        view = MediaRollView(movies, idx=0)
+        await interaction.followup.send(
+            content=header, embed=_format_media_embed(movies[0]), view=view
         )
-        if not movies:
-            await interaction.followup.send(
-                "Couldn't find a high-rated movie matching that filter right now."
+
+    @app_commands.command(
+        name="series",
+        description="Get a high-rated short bingeable Mini-Series recommendation (1–2 seasons)",
+    )
+    @app_commands.choices(
+        genre=[app_commands.Choice(name=k.title(), value=k) for k in TMDB_TV_GENRES]
+    )
+    async def series_cmd(
+        self, interaction: discord.Interaction, genre: str | None = None
+    ) -> None:
+        if not self._tmdb_auth():
+            await interaction.response.send_message(
+                "Mini-Series recommendations need `TMDB_API_KEY` or `TMDB_READ_TOKEN` set in `.env`.",
+                ephemeral=True,
             )
             return
-        random.shuffle(movies)
-        view = MovieRollView(self, movies, idx=0)
-        await interaction.followup.send(embed=_format_movie_embed(movies[0]), view=view)
+        await interaction.response.defer()
+        genre_id = TMDB_TV_GENRES.get(genre) if genre else None
+        shows = await self.fetch_curated_series(genre_id=genre_id, limit=12)
+        if not shows:
+            await interaction.followup.send(
+                "Couldn't find a short high-rated mini-series matching that filter right now."
+            )
+            return
+        random.shuffle(shows)
+        view = MediaRollView(shows, idx=0)
+        await interaction.followup.send(embed=_format_media_embed(shows[0]), view=view)

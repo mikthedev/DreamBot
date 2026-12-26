@@ -2398,6 +2398,30 @@ class Database:
             ).fetchone()
         return int(row["n"]) if row else 0
 
+    def list_guild_players_for_game(self, guild_id: int, title: str) -> list[int]:
+        """Return distinct user_ids who have played a game matching `title` in play_activity."""
+        import re
+
+        target = re.sub(r"[^a-z0-9]+", "", (title or "").lower())
+        if not target:
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT user_id, game_key, game_name
+                FROM play_activity
+                WHERE guild_id = ?
+                """,
+                (guild_id,),
+            ).fetchall()
+        matched: set[int] = set()
+        for r in rows:
+            gk = re.sub(r"[^a-z0-9]+", "", (r["game_key"] or "").lower())
+            gn = re.sub(r"[^a-z0-9]+", "", (r["game_name"] or "").lower())
+            if target == gk or target == gn or (len(target) >= 5 and (target in gn or gn in target)):
+                matched.add(int(r["user_id"]))
+        return sorted(matched)
+
     def count_community_feed_recent(
         self, guild_id: int, kind: str, hours: int
     ) -> int:

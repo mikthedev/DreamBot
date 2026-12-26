@@ -5,10 +5,12 @@ from pathlib import Path
 
 from community_feed import (
     build_movie_card,
+    build_series_card,
     build_showcase_list_post,
     compute_free_delete_at,
     filter_steam_deals,
     is_holiday_season,
+    is_mainstream_franchise,
     parse_epic_free_games,
 )
 from database import Database
@@ -102,10 +104,68 @@ def test_fancy_showcase_bundles_multiple_free_games():
         assert "Portal" in title and "Hades" in title
         assert content is None  # clean editorial cards without spammy top content
         assert len(embeds) == 2
-        # 2 store link buttons + 1 persistent Claimed counter button
-        assert len(view.children) == 3
+        # No redundant link buttons — only the essential Claimed button!
+        assert len(view.children) == 1
 
     asyncio.run(check())
+
+
+def test_hidden_gem_filter_series_and_activity_coop(tmp_path: Path):
+    assert is_mainstream_franchise("Avengers: Endgame") is True
+    assert is_mainstream_franchise("Prisoners") is False
+    assert (
+        build_movie_card(
+            {
+                "id": 1,
+                "title": "Spider-Man: No Way Home",
+                "vote_average": 8.0,
+                "vote_count": 5000,
+                "overview": "Peter Parker asks Doctor Strange for help.",
+            },
+            hidden_gem=True,
+        )
+        is None
+    )
+    show = build_series_card(
+        {
+            "id": 87108,
+            "name": "Chernobyl",
+            "vote_average": 8.7,
+            "vote_count": 6000,
+            "number_of_seasons": 1,
+            "number_of_episodes": 5,
+            "overview": "The true story of one of the worst man-made catastrophes in history.",
+            "first_air_date": "2019-05-06",
+            "genres": [{"name": "Drama"}],
+            "watch/providers": {"results": {"UA": {"flatrate": [{"provider_name": "Max"}]}}},
+        }
+    )
+    assert show is not None and show.episodes_label == "1 season · 5 eps" and show.streaming == ["Max"]
+
+    # Too many seasons -> rejected
+    long_show = build_series_card(
+        {
+            "id": 1399,
+            "name": "Long Running Show",
+            "vote_average": 8.5,
+            "vote_count": 5000,
+            "number_of_seasons": 8,
+            "number_of_episodes": 73,
+            "overview": "A very long show.",
+        }
+    )
+    assert long_show is None
+
+    # Activity-aware Co-op check
+    db = Database(tmp_path / "coop.db")
+    with db.connect() as conn:
+        for uid in (10, 20, 30):
+            conn.execute(
+                "INSERT INTO play_activity (guild_id, user_id, game_key, game_name, first_seen, last_seen) VALUES (1, ?, 'deep rock galactic', 'Deep Rock Galactic', '2026-01-01', '2026-12-01')",
+                (uid,),
+            )
+    assert len(db.list_guild_players_for_game(1, "Deep Rock Galactic")) == 3
+    assert db.list_guild_players_for_game(1, "It Takes Two") == []
 
 
 def test_movie_rich_metadata_and_reactions(tmp_path: Path):
@@ -121,7 +181,7 @@ def test_movie_rich_metadata_and_reactions(tmp_path: Path):
             "release_date": "2026-10-15",
             "genres": [{"name": "Sci-Fi"}, {"name": "Adventure"}],
             "credits": {"crew": [{"job": "Director", "name": "Denis Villeneuve"}]},
-            "watch/providers": {"results": {"US": {"flatrate": [{"provider_name": "Max"}]}}},
+            "watch/providers": {"results": {"UA": {"flatrate": [{"provider_name": "Max"}]}}},
         }
     )
     assert card is not None

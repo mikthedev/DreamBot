@@ -1815,6 +1815,15 @@ class AdminHubView(discord.ui.View):
         async def post_theater(inter: discord.Interaction) -> None:
             await run_kind(inter, "theater")
 
+        async def post_series(inter: discord.Interaction) -> None:
+            await run_kind(inter, "series")
+
+        async def post_coop(inter: discord.Interaction) -> None:
+            await run_kind(inter, "coop")
+
+        async def post_weekend(inter: discord.Interaction) -> None:
+            await run_kind(inter, "weekend")
+
         async def reset_history(inter: discord.Interaction) -> None:
             if not await self._admin_ok(inter):
                 return
@@ -1837,8 +1846,11 @@ class AdminHubView(discord.ui.View):
         for label, style, cb, row in (
             ("Check & post now", discord.ButtonStyle.success, post_all, 2),
             ("Free Games", discord.ButtonStyle.primary, post_free, 2),
-            ("Standout Deal", discord.ButtonStyle.primary, post_deals, 2),
-            ("🍿 Watch at Home", discord.ButtonStyle.primary, post_movies, 3),
+            ("Steam Deals", discord.ButtonStyle.primary, post_deals, 2),
+            ("⚡ Co-op Deal", discord.ButtonStyle.primary, post_coop, 2),
+            ("🆓 Free Weekend", discord.ButtonStyle.primary, post_weekend, 2),
+            ("💎 Hidden Gem", discord.ButtonStyle.primary, post_movies, 3),
+            ("📺 Mini-Series", discord.ButtonStyle.primary, post_series, 3),
             ("🎟️ In Theaters", discord.ButtonStyle.primary, post_theater, 3),
             ("Reset history", discord.ButtonStyle.secondary, reset_history, 4),
             ("Disable feed", discord.ButtonStyle.danger, disable_feed, 4),

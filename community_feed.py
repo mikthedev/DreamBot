@@ -48,6 +48,14 @@ _JUNK_TITLE_RE = re.compile(
     re.I,
 )
 
+# Block platformers / 2D side-scrollers from Steam Deals & Co-op Deal recommendations
+_PLATFORMER_RE = re.compile(
+    r"\b(platformer|platforming|2d\s+platform|side[- ]scroll\w*|metroidvania|jump[- ]and[- ]run|battleblock\s+theater)\b",
+    re.I,
+)
+
+_ABBREV_RE = re.compile(r"\b(?:U\.S|U\.K|U\.N|Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc)\.$", re.I)
+
 # Mega-franchise & Wattpad teen-romance fluff to skip in auto "Hidden Gem" posts
 # (still searchable via /movie vibe:blockbuster or explicit genre)
 _MAINSTREAM_FRANCHISE_RE = re.compile(
@@ -154,14 +162,21 @@ def _norm_title(title: str) -> str:
 
 
 def _first_sentence(text: str, title: str = "", max_chars: int = 180) -> str:
-    """Return 1 clean, natural sentence (never repeating the title or cutting mid-word)."""
+    """Return 1 clean, natural sentence (never splitting on 'U.S.'/'Dr.' or repeating the title)."""
     cleaned = re.sub(r"<[^>]+>", "", text or "")
     cleaned = " ".join(cleaned.split()).strip()
     if not cleaned or len(cleaned) < 12:
         return ""
     if title and _norm_title(cleaned) == _norm_title(title):
         return ""
-    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    # Split on sentence boundaries while preserving abbreviations like U.S., Dr., Mr.
+    raw_parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    parts: list[str] = []
+    for p in raw_parts:
+        if parts and _ABBREV_RE.search(parts[-1]):
+            parts[-1] = f"{parts[-1]} {p}"
+        else:
+            parts.append(p)
     out = parts[0]
     if len(out) < 75 and len(parts) > 1 and len(out) + 1 + len(parts[1]) <= max_chars:
         out = f"{out} {parts[1]}"
@@ -1000,6 +1015,36 @@ def build_showcase_list_post(
     return thread_title[:100], None, embeds, view
 
 
+def build_media_list_post(
+    cards: list[FeedCard],
+    kind: str,  # "movie" (weekly Watchlist with optional Mini-Series bonus) | "theater" (monthly list)
+    now: datetime | None = None,
+) -> tuple[str, str | None, list[discord.Embed], discord.ui.View]:
+    """Build a clean multi-card Forum post for Weekly Watchlist (4 movies + 1 mini-series) or Monthly In Theaters."""
+    if len(cards) == 1:
+        return build_single_post(cards[0])
+
+    now = now or datetime.now(timezone.utc)
+    shown = cards[:5]
+    embeds = [_format_media_embed(c) for c in shown]
+
+    view = discord.ui.View(timeout=None)
+    bundle_key = f"bundle:{kind}:{shown[0].item_key}"
+    view.add_item(FeedReactButton("watch", bundle_key))
+    view.add_item(FeedReactButton("worth", bundle_key))
+
+    if kind == "theater":
+        month_lbl = now.strftime("%B")
+        thread_title = f"In Theaters · {month_lbl} ({len(shown)} Movies)"
+    else:
+        date_lbl = now.strftime("%b %d")
+        has_series = any(c.kind == "series" for c in shown)
+        suffix = "Movies & Series" if has_series else "Movies"
+        thread_title = f"Weekend Watchlist · {date_lbl} ({len(shown)} {suffix})"
+
+    return thread_title[:100], None, embeds, view
+
+
 class MediaRollView(discord.ui.View):
     """Interactive /movie or /series reply with 'Another pick' reroll + persistent reaction buttons."""
 
@@ -1133,8 +1178,17 @@ class CommunityFeedCog(commands.Cog):
                 mode = ""
             non_indie_genres = [g for g in genres if g.lower() != "indie"]
             po = info.get("price_overview") or {}
+            blob = " ".join(
+                [
+                    info.get("name") or "",
+                    info.get("short_description") or "",
+                    info.get("about_the_game") or "",
+                    " ".join(genres),
+                ]
+            )
             return {
                 "is_indie": any(g.lower() == "indie" for g in genres),
+                "is_platformer": bool(_PLATFORMER_RE.search(blob)),
                 "genre_label": ", ".join((non_indie_genres or genres)[:2]),
                 "play_mode": mode,
                 "short_description": info.get("short_description") or "",
@@ -1279,9 +1333,12 @@ class CommunityFeedCog(commands.Cog):
                 continue
             kept_free.append(c)
 
-        top_deals = deal_cards[:12]
-        for c in top_deals:
-            await self._enrich_game_card(c)
+        top_deals: list[FeedCard] = []
+        for c in deal_cards[:18]:
+            meta = await self._enrich_game_card(c)
+            if meta.get("is_platformer") or _PLATFORMER_RE.search(c.title):
+                continue
+            top_deals.append(c)
 
         return kept_free, _diversify_deals(top_deals, limit=8)
 
@@ -1490,38 +1547,35 @@ class CommunityFeedCog(commands.Cog):
                 params["without_genres"] = "10402,10770"
 
         if vibe == "theater":
+            if not genre_id:
+                params["without_genres"] = "16,99,10402,10770,10751,18"
             params.update({
                 "region": "UA",
                 "sort_by": "popularity.desc",
                 "with_release_type": "3",
-                # primary_release_date prevents old 2021/2024 IMAX re-releases from showing up
                 "primary_release_date.gte": (now - timedelta(days=90)).strftime("%Y-%m-%d"),
                 "primary_release_date.lte": now.strftime("%Y-%m-%d"),
                 "vote_count.gte": "120",
                 "vote_average.gte": "6.8",
             })
         elif vibe == "gem":
-            # Smart, fun, crowd-pleasing gems (Tetris, The Holdovers, Air, Wake Up Dead Man vibe)
+            # Fun, interesting, hangout-worthy picks: Comedy, Action, Adventure, Mystery, Sci-Fi, Crime, Rom-Com
+            # Explicitly excludes Drama (18), Kids/Family (10751), Docs (99), Animation (16) unless searched!
             if not genre_id:
-                params["without_genres"] = "16,99,10402,10770,10751"  # skip Kids/Family/Docs/Anime
-                if now.month == 10 and random.random() < 0.4:
-                    # October seasonal: smart thrillers & horror-comedies
+                params["without_genres"] = "16,99,10402,10770,10751,18"
+                if now.month == 10 and random.random() < 0.35:
                     params["with_genres"] = "27|53|9648"
-                elif now.month == 12 and random.random() < 0.35:
-                    # December seasonal: cozy comedy-dramas & holiday vibes
-                    params["with_genres"] = "35"
-                    params["with_keywords"] = "207317|65|10183"  # christmas / holiday / winter
                 else:
-                    # 65% Comedy-forward mix, 35% broader smart Mystery/Crime/Adventure/Rom-Com mix
-                    params["with_genres"] = "35" if random.random() < 0.65 else "35|9648|80|12|10749"
+                    # Strong Comedy priority + fun Action/Adventure/Mystery/Sci-Fi/Crime
+                    params["with_genres"] = "35" if random.random() < 0.65 else "35|28|12|9648|878|80|53"
             params.update({
                 "sort_by": "popularity.desc",
                 "with_original_language": "en",
                 "primary_release_date.gte": "2016-01-01",
                 "primary_release_date.lte": (now - timedelta(days=30)).strftime("%Y-%m-%d"),
                 "vote_count.gte": "350",
-                "vote_count.lte": "12000",
-                "vote_average.gte": "7.3",
+                "vote_count.lte": "14000",
+                "vote_average.gte": "7.2",
             })
         elif vibe == "classic":
             # Forgotten greats (1992–2015, ≥7.6, 800–7500 votes)
@@ -1598,10 +1652,10 @@ class CommunityFeedCog(commands.Cog):
             "language": "en-US",
             "with_original_language": "en",
             "sort_by": "popularity.desc",
-            # Exclude anime, docs, kids, news, reality, soap, talk
-            "without_genres": "16,99,10762,10763,10764,10766,10767",
-            "vote_count.gte": "350",
-            "vote_average.gte": "7.8",
+            # Exclude Drama (18), Family (10751), anime, docs, kids, news, reality, soap, talk unless explicitly searched
+            "without_genres": "16,99,10751,10762,10763,10764,10766,10767" if genre_id == 18 else "18,16,99,10751,10762,10763,10764,10766,10767",
+            "vote_count.gte": "300",
+            "vote_average.gte": "7.7",
             "first_air_date.gte": "2016-01-01",
             "page": str(random.randint(1, 3)),
         }
@@ -1835,85 +1889,77 @@ class CommunityFeedCog(commands.Cog):
                     )
                     posted += 1
 
-        # 5) Hidden Gem Movie (auto: Friday evening on even ISO weeks; manual: anytime)
+        # 5) Weekly Watchlist: 1 bundled post of 4 fun Movies + 1 bonus Mini-Series (zero feed flooding!)
         if only_kind in ("all", "movies") and self._tmdb_auth():
-            allow_auto = is_movie_night_window(now) and not is_series_week(now)
+            allow_auto = is_movie_night_window(now)
             recent_movies = db.count_community_feed_recent(guild_id, "movie", hours=6 * 24)
             if manual or only_kind == "movies" or (allow_auto and recent_movies == 0):
-                movies = await self.fetch_curated_movies(limit=10, vibe="gem")
+                movies = await self.fetch_curated_movies(limit=12, vibe="gem")
+                fresh_movies: list[FeedCard] = []
                 for card in movies:
-                    if await self._is_already_live(guild, channel, card.item_key):
-                        continue
-                    title, content, embeds, view = build_single_post(card, store_emojis=emojis)
+                    if not await self._is_already_live(guild, channel, card.item_key):
+                        fresh_movies.append(card)
+                    if len(fresh_movies) >= 4:
+                        break
+                # Include 1 fun Mini-Series right inside the weekly watchlist
+                shows = await self.fetch_curated_series(limit=8)
+                bonus_series: list[FeedCard] = []
+                for s in shows:
+                    if not await self._is_already_live(guild, channel, s.item_key):
+                        bonus_series.append(s)
+                        break
+                bundle = fresh_movies + bonus_series
+                if bundle:
+                    title, content, embeds, view = build_media_list_post(
+                        bundle, kind="movie", now=now
+                    )
                     ok, tid = await self._send_showcase(
                         channel, "movie", title, content, embeds, view
                     )
                     if ok:
-                        db.mark_community_feed_posted(
-                            guild_id,
-                            card.item_key,
-                            card.kind,
-                            card.title,
-                            thread_id=tid,
-                            channel_id=channel.id,
-                        )
-                        posted += 1
-                        break
+                        for card in bundle:
+                            db.mark_community_feed_posted(
+                                guild_id,
+                                card.item_key,
+                                card.kind,
+                                card.title,
+                                thread_id=tid,
+                                channel_id=channel.id,
+                            )
+                        posted += len(bundle)
 
-        # 6) Short Binge / Mini-Series Pick (auto: Friday evening on odd ISO weeks; manual: anytime)
-        if only_kind in ("all", "series") and self._tmdb_auth():
-            allow_auto = is_movie_night_window(now) and is_series_week(now)
-            recent_series = db.count_community_feed_recent(guild_id, "series", hours=6 * 24)
-            if manual or only_kind == "series" or (allow_auto and recent_series == 0):
-                shows = await self.fetch_curated_series(limit=8)
-                for card in shows:
-                    if await self._is_already_live(guild, channel, card.item_key):
-                        continue
-                    title, content, embeds, view = build_single_post(card, store_emojis=emojis)
-                    ok, tid = await self._send_showcase(
-                        channel, "series", title, content, embeds, view
-                    )
-                    if ok:
-                        db.mark_community_feed_posted(
-                            guild_id,
-                            card.item_key,
-                            card.kind,
-                            card.title,
-                            thread_id=tid,
-                            channel_id=channel.id,
-                        )
-                        posted += 1
-                        break
-
-        # 7) In Theaters Movie Pick (auto: only standout ≥7.2 / ≥300 votes, max once per 10 days; manual: anytime)
+        # 6) Monthly In Theaters List: up to 5 cool new theatrical movies in ONE post (once per 30 days)
         if only_kind in ("all", "theater") and self._tmdb_auth():
             allow_auto = is_movie_night_window(now)
             recent_theater = db.count_community_feed_recent(
-                guild_id, "theater", hours=10 * 24
+                guild_id, "theater", hours=28 * 24
             )
             if manual or only_kind == "theater" or (allow_auto and recent_theater == 0):
-                theater_movies = await self.fetch_curated_movies(limit=10, vibe="theater")
+                theater_movies = await self.fetch_curated_movies(limit=12, vibe="theater")
+                fresh_theater: list[FeedCard] = []
                 for card in theater_movies:
-                    if not manual and only_kind == "all":
-                        if (card.rating_ten or 0) < 7.2 or (card.rating_count or 0) < 300:
-                            continue
-                    if await self._is_already_live(guild, channel, card.item_key):
-                        continue
-                    title, content, embeds, view = build_single_post(card, store_emojis=emojis)
+                    if not await self._is_already_live(guild, channel, card.item_key):
+                        fresh_theater.append(card)
+                    if len(fresh_theater) >= 5:
+                        break
+                if fresh_theater:
+                    title, content, embeds, view = build_media_list_post(
+                        fresh_theater, kind="theater", now=now
+                    )
                     ok, tid = await self._send_showcase(
                         channel, "theater", title, content, embeds, view
                     )
                     if ok:
-                        db.mark_community_feed_posted(
-                            guild_id,
-                            card.item_key,
-                            card.kind,
-                            card.title,
-                            thread_id=tid,
-                            channel_id=channel.id,
-                        )
-                        posted += 1
-                        break
+                        for card in fresh_theater:
+                            db.mark_community_feed_posted(
+                                guild_id,
+                                card.item_key,
+                                card.kind,
+                                card.title,
+                                thread_id=tid,
+                                channel_id=channel.id,
+                            )
+                        posted += len(fresh_theater)
 
         return posted
 

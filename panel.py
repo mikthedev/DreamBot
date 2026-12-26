@@ -1849,9 +1849,8 @@ class AdminHubView(discord.ui.View):
             ("Steam Deals", discord.ButtonStyle.primary, post_deals, 2),
             ("⚡ Co-op Deal", discord.ButtonStyle.primary, post_coop, 2),
             ("🆓 Free Weekend", discord.ButtonStyle.primary, post_weekend, 2),
-            ("💎 Hidden Gem", discord.ButtonStyle.primary, post_movies, 3),
-            ("📺 Mini-Series", discord.ButtonStyle.primary, post_series, 3),
-            ("🎟️ In Theaters", discord.ButtonStyle.primary, post_theater, 3),
+            ("🍿 Weekly Watchlist", discord.ButtonStyle.primary, post_movies, 3),
+            ("🎟️ Monthly Theaters", discord.ButtonStyle.primary, post_theater, 3),
             ("Reset history", discord.ButtonStyle.secondary, reset_history, 4),
             ("Disable feed", discord.ButtonStyle.danger, disable_feed, 4),
         ):

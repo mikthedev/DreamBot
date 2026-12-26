@@ -1384,56 +1384,65 @@ class CommunityFeedCog(commands.Cog):
         is_theater = vibe == "theater"
         is_gem = vibe in ("gem", "classic", "mindbender")
 
-        page = str(random.randint(1, 3)) if is_gem else "1"
+        page = str(random.randint(1, 4)) if is_gem else "1"
         params: dict[str, str] = {
             **base_params,
             "language": "en-US",
             "include_adult": "false",
-            "without_genres": "16",  # keep anime/kids animation out unless explicitly asked
+            # Exclude Animation (16), Documentary (99), Music/Concerts (10402), TV Movie (10770) unless explicitly asked
+            "without_genres": "16,99,10402,10770",
+            "with_runtime.gte": "85",
             "page": page,
         }
         if genre_id:
             params["with_genres"] = str(genre_id)
-            params.pop("without_genres", None)
+            if genre_id in (16, 99):
+                params["without_genres"] = "10402,10770"
 
         if vibe == "theater":
             params.update({
                 "region": "UA",
                 "sort_by": "popularity.desc",
                 "with_release_type": "3",
-                "release_date.gte": (now - timedelta(days=60)).strftime("%Y-%m-%d"),
-                "release_date.lte": now.strftime("%Y-%m-%d"),
-                "vote_count.gte": "150",
+                # primary_release_date prevents old 2021/2024 IMAX re-releases from showing up
+                "primary_release_date.gte": (now - timedelta(days=90)).strftime("%Y-%m-%d"),
+                "primary_release_date.lte": now.strftime("%Y-%m-%d"),
+                "vote_count.gte": "120",
                 "vote_average.gte": "6.8",
             })
         elif vibe == "gem":
-            # Acclaimed, non-mainstream hidden gems (400–6500 votes, ≥7.5 rating, 2005–present)
+            # Acclaimed, non-mainstream feature films (600–6500 votes, ≥7.5; skip teen romance unless requested)
+            if not genre_id:
+                params["without_genres"] = "16,99,10402,10770,10749"
             params.update({
-                "sort_by": "vote_average.desc",
-                "primary_release_date.gte": "2005-01-01",
+                "sort_by": "popularity.desc",
+                "with_original_language": "en",
+                "primary_release_date.gte": "2008-01-01",
                 "primary_release_date.lte": (now - timedelta(days=60)).strftime("%Y-%m-%d"),
-                "vote_count.gte": "400",
+                "vote_count.gte": "600",
                 "vote_count.lte": "6500",
                 "vote_average.gte": "7.5",
             })
         elif vibe == "classic":
-            # Forgotten greats (1992–2015, ≥7.6, 500–7000 votes)
+            # Forgotten greats (1992–2015, ≥7.6, 800–7500 votes)
             params.update({
-                "sort_by": "vote_average.desc",
+                "sort_by": "popularity.desc",
+                "with_original_language": "en",
                 "primary_release_date.gte": "1992-01-01",
                 "primary_release_date.lte": "2015-12-31",
-                "vote_count.gte": "500",
-                "vote_count.lte": "7000",
+                "vote_count.gte": "800",
+                "vote_count.lte": "7500",
                 "vote_average.gte": "7.6",
             })
         elif vibe == "mindbender":
             params.update({
-                "sort_by": "vote_average.desc",
+                "sort_by": "popularity.desc",
+                "with_original_language": "en",
                 "with_genres": str(genre_id or "9648|53|878"),
                 "primary_release_date.gte": "2000-01-01",
-                "vote_count.gte": "400",
+                "vote_count.gte": "500",
                 "vote_count.lte": "9000",
-                "vote_average.gte": "7.5",
+                "vote_average.gte": "7.4",
             })
         elif vibe == "recent":
             params.update({
@@ -1487,11 +1496,12 @@ class CommunityFeedCog(commands.Cog):
         params: dict[str, str] = {
             **base_params,
             "language": "en-US",
-            "sort_by": "vote_average.desc",
-            "without_genres": "16,10762,10764,10767",  # no anime/kids/reality/talk
-            "vote_count.gte": "300",
-            "vote_average.gte": "7.9",
-            "first_air_date.gte": "2014-01-01",
+            "with_original_language": "en",
+            "sort_by": "popularity.desc",
+            "without_genres": "16,99,10762,10764,10767",  # no anime/docs/kids/reality/talk
+            "vote_count.gte": "400",
+            "vote_average.gte": "7.8",
+            "first_air_date.gte": "2016-01-01",
             "page": str(random.randint(1, 3)),
         }
         if genre_id:
@@ -1510,7 +1520,7 @@ class CommunityFeedCog(commands.Cog):
         results = list(data.get("results") or [])
         random.shuffle(results)
         cards: list[FeedCard] = []
-        for s in results[: limit + 10]:
+        for s in results:
             if len(cards) >= limit:
                 break
             sid = s.get("id")

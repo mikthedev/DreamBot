@@ -48,9 +48,10 @@ _JUNK_TITLE_RE = re.compile(
     re.I,
 )
 
-# Mega-franchise titles to skip in auto "Hidden Gem" posts (still searchable via /movie vibe:blockbuster)
+# Mega-franchise & Wattpad teen-romance fluff to skip in auto "Hidden Gem" posts
+# (still searchable via /movie vibe:blockbuster or explicit genre)
 _MAINSTREAM_FRANCHISE_RE = re.compile(
-    r"\b(avengers|spider-?man|iron\s+man|thor\b|captain\s+america|guardians\s+of\s+the\s+galaxy|black\s+panther|doctor\s+strange|ant-?man|deadpool|batman|superman|joker\b|star\s+wars|fast\s+&\s+furious|fast\s+x|jurassic|transformers|avatar\b|minions|despicable\s+me|frozen\b|toy\s+story|harry\s+potter|lord\s+of\s+the\s+rings)\b",
+    r"\b(avengers|spider-?man|iron\s+man|thor\b|captain\s+america|guardians\s+of\s+the\s+galaxy|black\s+panther|doctor\s+strange|ant-?man|deadpool|batman|superman|joker\b|star\s+wars|fast\s+&\s+furious|fast\s+x|jurassic|transformers|avatar\b|minions|despicable\s+me|frozen\b|toy\s+story|harry\s+potter|lord\s+of\s+the\s+rings|kissing\s+booth|gabriel's\s+inferno|after\s+we|purple\s+hearts|culpa\s+m|through\s+my\s+window|my\s+fault)\b",
     re.I,
 )
 
@@ -544,7 +545,7 @@ def build_movie_card(
     rating = float(movie.get("vote_average") or 0)
     votes = int(movie.get("vote_count") or 0)
     min_rating = (
-        7.5
+        7.3
         if hidden_gem
         else max(6.8, config.MOVIE_MIN_RATING - 0.2)
         if theater
@@ -1411,17 +1412,20 @@ class CommunityFeedCog(commands.Cog):
                 "vote_average.gte": "6.8",
             })
         elif vibe == "gem":
-            # Acclaimed, non-mainstream feature films (600–6500 votes, ≥7.5; skip teen romance unless requested)
+            # Smart, fun, crowd-pleasing gems (Tetris, The Holdovers, Air, Wake Up Dead Man vibe)
+            # Prioritizes Comedy / Mystery / Crime / Comedy-Drama / Feel-good with real stars & scripts
             if not genre_id:
-                params["without_genres"] = "16,99,10402,10770,10749"
+                params["without_genres"] = "16,99,10402,10770,10751"  # also skip Kids/Family unless asked
+                # 65% Comedy-forward mix, 35% broader smart Mystery/Crime/Biopic/Rom-Com mix
+                params["with_genres"] = "35" if random.random() < 0.65 else "35|9648|80|12|10749"
             params.update({
                 "sort_by": "popularity.desc",
                 "with_original_language": "en",
-                "primary_release_date.gte": "2008-01-01",
-                "primary_release_date.lte": (now - timedelta(days=60)).strftime("%Y-%m-%d"),
-                "vote_count.gte": "600",
-                "vote_count.lte": "6500",
-                "vote_average.gte": "7.5",
+                "primary_release_date.gte": "2016-01-01",
+                "primary_release_date.lte": (now - timedelta(days=30)).strftime("%Y-%m-%d"),
+                "vote_count.gte": "350",
+                "vote_count.lte": "12000",
+                "vote_average.gte": "7.3",
             })
         elif vibe == "classic":
             # Forgotten greats (1992–2015, ≥7.6, 800–7500 votes)

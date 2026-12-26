@@ -210,9 +210,95 @@ def is_holiday_season(now: datetime | None = None) -> bool:
 def is_movie_night_window(
     now_utc: datetime | None = None, tz_name: str | None = None
 ) -> bool:
+    """Friday evening (17:00+) or Saturday catch-up in server local time."""
     now_utc = now_utc or datetime.now(timezone.utc)
     local = now_utc.astimezone(ZoneInfo(tz_name or config.BIRTHDAY_TIMEZONE))
     return (local.weekday() == 4 and local.hour >= 17) or local.weekday() == 5
+
+
+def is_weekend_deals_window(
+    now_utc: datetime | None = None, tz_name: str | None = None
+) -> bool:
+    """Saturday (12:00+) or Sunday catch-up for the weekly Steam/Co-op deals drop."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    local = now_utc.astimezone(ZoneInfo(tz_name or config.BIRTHDAY_TIMEZONE))
+    return (local.weekday() == 5 and local.hour >= 12) or local.weekday() == 6
+
+
+def is_series_week(now_utc: datetime | None = None) -> bool:
+    """Alternate Friday Weekend Watch: even ISO weeks = Hidden Gem Movie, odd = Mini-Series."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    return (now_utc.isocalendar().week % 2) == 1
+
+
+def _editorial_hook(card: FeedCard, now: datetime | None = None) -> str:
+    """Zero-AI, data-driven kicker that explains why this pick is worth checking out."""
+    now = now or datetime.now(timezone.utc)
+    g = (card.genre_label or "").lower()
+
+    if card.kind == "theater":
+        return "🎟️ Big-Screen Pick · Now in Theaters"
+
+    if card.kind == "series":
+        m = re.search(r"(\d+)\s*eps", card.episodes_label or "")
+        eps = int(m.group(1)) if m else 0
+        if 0 < eps <= 10:
+            return f"📺 1-Weekend Binge · Just {eps} episodes"
+        if eps > 0:
+            return f"📺 Tight Mini-Series · {eps} episodes"
+        return "📺 Short Binge-Worthy Series"
+
+    if card.kind == "movie":
+        if now.month == 12 and ("comedy" in g or "drama" in g):
+            return "🎄 Cozy Winter Watch · Smart Pick"
+        if now.month == 10 and ("horror" in g or "thriller" in g or "mystery" in g):
+            return "🎃 October Watch · Sharp Thriller"
+        if "comedy" in g and "romance" in g:
+            return "❤️ Feel-Good Rom-Com · Easy Weekend Watch"
+        if "comedy" in g and ("crime" in g or "mystery" in g):
+            return "🕵️ Smart Comedy-Mystery · Fun Watch"
+        if "comedy" in g:
+            return "😂 Smart Comedy · Easy Weekend Watch"
+        if "mystery" in g or "thriller" in g:
+            return "🧠 Clever Thriller · Worth Going In Blind"
+        if "crime" in g:
+            return "🎬 Sharp Crime Pick · Hidden Gem"
+        return "💎 Hidden Gem · Worth Your Evening"
+
+    return ""
+
+
+def _diversify_deals(cards: list[FeedCard], limit: int = 5) -> list[FeedCard]:
+    """Favor fun, approachable genres (Co-op/Action/RPG/Adventure) and cap pure Sim/Strategy to max 1."""
+    def score(c: FeedCard) -> tuple[int, int, int]:
+        g = (c.genre_label or "").lower()
+        fun_bonus = 0
+        if "Co-op" in c.play_mode or "Multiplayer" in c.play_mode:
+            fun_bonus += 3
+        if any(k in g for k in ("action", "adventure", "rpg", "casual")):
+            fun_bonus += 2
+        if any(k in g for k in ("simulation", "strategy")) and not any(
+            k in g for k in ("action", "adventure", "rpg")
+        ):
+            fun_bonus -= 2
+        return (fun_bonus, c.rating_pct or 0, c.discount_pct)
+
+    ranked = sorted(cards, key=score, reverse=True)
+    picked: list[FeedCard] = []
+    sim_strat_count = 0
+    for c in ranked:
+        g = (c.genre_label or "").lower()
+        is_pure_sim = any(k in g for k in ("simulation", "strategy")) and not any(
+            k in g for k in ("action", "adventure", "rpg")
+        )
+        if is_pure_sim and sim_strat_count >= 1:
+            continue
+        if is_pure_sim:
+            sim_strat_count += 1
+        picked.append(c)
+        if len(picked) >= limit:
+            break
+    return picked
 
 
 def compute_free_delete_at(
@@ -779,6 +865,9 @@ def _format_media_embed(card: FeedCard) -> discord.Embed:
         url=card.url,
         color=card.color,
     )
+    hook = _editorial_hook(card)
+    if hook:
+        embed.set_author(name=hook)
     if card.image_url:
         embed.set_image(url=card.image_url)
     return embed
@@ -1190,11 +1279,11 @@ class CommunityFeedCog(commands.Cog):
                 continue
             kept_free.append(c)
 
-        top_deals = deal_cards[:8]
+        top_deals = deal_cards[:12]
         for c in top_deals:
             await self._enrich_game_card(c)
 
-        return kept_free, top_deals
+        return kept_free, _diversify_deals(top_deals, limit=8)
 
     async def fetch_activity_aware_coop_deals(
         self, guild: discord.Guild
@@ -1413,11 +1502,18 @@ class CommunityFeedCog(commands.Cog):
             })
         elif vibe == "gem":
             # Smart, fun, crowd-pleasing gems (Tetris, The Holdovers, Air, Wake Up Dead Man vibe)
-            # Prioritizes Comedy / Mystery / Crime / Comedy-Drama / Feel-good with real stars & scripts
             if not genre_id:
-                params["without_genres"] = "16,99,10402,10770,10751"  # also skip Kids/Family unless asked
-                # 65% Comedy-forward mix, 35% broader smart Mystery/Crime/Biopic/Rom-Com mix
-                params["with_genres"] = "35" if random.random() < 0.65 else "35|9648|80|12|10749"
+                params["without_genres"] = "16,99,10402,10770,10751"  # skip Kids/Family/Docs/Anime
+                if now.month == 10 and random.random() < 0.4:
+                    # October seasonal: smart thrillers & horror-comedies
+                    params["with_genres"] = "27|53|9648"
+                elif now.month == 12 and random.random() < 0.35:
+                    # December seasonal: cozy comedy-dramas & holiday vibes
+                    params["with_genres"] = "35"
+                    params["with_keywords"] = "207317|65|10183"  # christmas / holiday / winter
+                else:
+                    # 65% Comedy-forward mix, 35% broader smart Mystery/Crime/Adventure/Rom-Com mix
+                    params["with_genres"] = "35" if random.random() < 0.65 else "35|9648|80|12|10749"
             params.update({
                 "sort_by": "popularity.desc",
                 "with_original_language": "en",
@@ -1502,14 +1598,17 @@ class CommunityFeedCog(commands.Cog):
             "language": "en-US",
             "with_original_language": "en",
             "sort_by": "popularity.desc",
-            "without_genres": "16,99,10762,10764,10767",  # no anime/docs/kids/reality/talk
-            "vote_count.gte": "400",
+            # Exclude anime, docs, kids, news, reality, soap, talk
+            "without_genres": "16,99,10762,10763,10764,10766,10767",
+            "vote_count.gte": "350",
             "vote_average.gte": "7.8",
             "first_air_date.gte": "2016-01-01",
             "page": str(random.randint(1, 3)),
         }
         if genre_id:
             params["with_genres"] = str(genre_id)
+        else:
+            params["with_genres"] = "35|9648|80|10765|10759"
         try:
             async with http.get(
                 f"{TMDB_API_BASE}/discover/tv", params=params, headers=headers
@@ -1659,10 +1758,10 @@ class CommunityFeedCog(commands.Cog):
                         )
                     posted += len(shown)
 
-        # 2) Standout Steam Deals (in UAH, clean buttons only)
+        # 2) Standout Steam Deals (auto: Saturday weekend drop, manual: anytime)
         if only_kind in ("all", "deals"):
-            recent_deals = db.count_community_feed_recent(guild_id, "deal", hours=24)
-            if manual or only_kind == "deals" or recent_deals < config.STEAM_DEAL_MAX_PER_DAY:
+            recent_deals = db.count_community_feed_recent(guild_id, "deal", hours=6 * 24)
+            if manual or only_kind == "deals" or (is_weekend_deals_window(now) and recent_deals == 0):
                 _, steam_deals = await self.fetch_steam_curated()
                 new_deals: list[FeedCard] = []
                 for c in steam_deals:
@@ -1689,10 +1788,10 @@ class CommunityFeedCog(commands.Cog):
                             )
                         posted += len(new_deals)
 
-        # 3) Activity-Aware Co-op Deal Spotlight (only if 0–2 server members played it!)
+        # 3) Activity-Aware Co-op Deal Spotlight (auto: Saturday weekend drop, manual: anytime)
         if only_kind in ("all", "coop"):
-            recent_coop = db.count_community_feed_recent(guild_id, "coop", hours=72)
-            if manual or only_kind == "coop" or recent_coop == 0:
+            recent_coop = db.count_community_feed_recent(guild_id, "coop", hours=6 * 24)
+            if manual or only_kind == "coop" or (is_weekend_deals_window(now) and recent_coop == 0):
                 coop_picks = await self.fetch_activity_aware_coop_deals(guild)
                 for card in coop_picks:
                     if await self._is_already_live(guild, channel, card.item_key):
@@ -1713,7 +1812,7 @@ class CommunityFeedCog(commands.Cog):
                         posted += 1
                         break
 
-        # 4) Steam Free Weekends
+        # 4) Steam Free Weekends (instant whenever active)
         if only_kind in ("all", "weekend"):
             weekends = await self.fetch_steam_free_weekends()
             for card in weekends:
@@ -1736,13 +1835,10 @@ class CommunityFeedCog(commands.Cog):
                     )
                     posted += 1
 
-        # 5) Hidden Gem Movie (Watch at Home — Friday evenings auto, manual anytime)
+        # 5) Hidden Gem Movie (auto: Friday evening on even ISO weeks; manual: anytime)
         if only_kind in ("all", "movies") and self._tmdb_auth():
-            allow_auto = is_movie_night_window(now)
-            interval_hours = config.MOVIE_POST_INTERVAL_DAYS * 24
-            recent_movies = db.count_community_feed_recent(
-                guild_id, "movie", hours=interval_hours
-            )
+            allow_auto = is_movie_night_window(now) and not is_series_week(now)
+            recent_movies = db.count_community_feed_recent(guild_id, "movie", hours=6 * 24)
             if manual or only_kind == "movies" or (allow_auto and recent_movies == 0):
                 movies = await self.fetch_curated_movies(limit=10, vibe="gem")
                 for card in movies:
@@ -1764,10 +1860,10 @@ class CommunityFeedCog(commands.Cog):
                         posted += 1
                         break
 
-        # 6) Short Binge / Mini-Series Pick (1–2 seasons, ≤24 eps)
+        # 6) Short Binge / Mini-Series Pick (auto: Friday evening on odd ISO weeks; manual: anytime)
         if only_kind in ("all", "series") and self._tmdb_auth():
-            allow_auto = is_movie_night_window(now)
-            recent_series = db.count_community_feed_recent(guild_id, "series", hours=7 * 24)
+            allow_auto = is_movie_night_window(now) and is_series_week(now)
+            recent_series = db.count_community_feed_recent(guild_id, "series", hours=6 * 24)
             if manual or only_kind == "series" or (allow_auto and recent_series == 0):
                 shows = await self.fetch_curated_series(limit=8)
                 for card in shows:
@@ -1789,15 +1885,18 @@ class CommunityFeedCog(commands.Cog):
                         posted += 1
                         break
 
-        # 7) In Theaters Movie Pick
+        # 7) In Theaters Movie Pick (auto: only standout ≥7.2 / ≥300 votes, max once per 10 days; manual: anytime)
         if only_kind in ("all", "theater") and self._tmdb_auth():
             allow_auto = is_movie_night_window(now)
             recent_theater = db.count_community_feed_recent(
-                guild_id, "theater", hours=7 * 24
+                guild_id, "theater", hours=10 * 24
             )
             if manual or only_kind == "theater" or (allow_auto and recent_theater == 0):
                 theater_movies = await self.fetch_curated_movies(limit=10, vibe="theater")
                 for card in theater_movies:
+                    if not manual and only_kind == "all":
+                        if (card.rating_ten or 0) < 7.2 or (card.rating_count or 0) < 300:
+                            continue
                     if await self._is_already_live(guild, channel, card.item_key):
                         continue
                     title, content, embeds, view = build_single_post(card, store_emojis=emojis)

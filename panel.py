@@ -1790,7 +1790,9 @@ class AdminHubView(discord.ui.View):
                 )
                 return
             await inter.response.defer(ephemeral=True)
-            count = await cog.run_feed_for_guild(self.guild_id, ch_id, only_kind=kind)
+            count = await cog.run_feed_for_guild(
+                self.guild_id, ch_id, only_kind=kind, manual=True
+            )
             await inter.followup.send(
                 f"Posted **{count}** new curated item(s) to <#{ch_id}>."
                 if count
@@ -1809,6 +1811,9 @@ class AdminHubView(discord.ui.View):
 
         async def post_movies(inter: discord.Interaction) -> None:
             await run_kind(inter, "movies")
+
+        async def post_theater(inter: discord.Interaction) -> None:
+            await run_kind(inter, "theater")
 
         async def reset_history(inter: discord.Interaction) -> None:
             if not await self._admin_ok(inter):
@@ -1833,9 +1838,10 @@ class AdminHubView(discord.ui.View):
             ("Check & post now", discord.ButtonStyle.success, post_all, 2),
             ("Free Games", discord.ButtonStyle.primary, post_free, 2),
             ("Standout Deal", discord.ButtonStyle.primary, post_deals, 2),
-            ("Movie Pick", discord.ButtonStyle.primary, post_movies, 2),
-            ("Reset history", discord.ButtonStyle.secondary, reset_history, 3),
-            ("Disable feed", discord.ButtonStyle.danger, disable_feed, 3),
+            ("🍿 Watch at Home", discord.ButtonStyle.primary, post_movies, 3),
+            ("🎟️ In Theaters", discord.ButtonStyle.primary, post_theater, 3),
+            ("Reset history", discord.ButtonStyle.secondary, reset_history, 4),
+            ("Disable feed", discord.ButtonStyle.danger, disable_feed, 4),
         ):
             btn = discord.ui.Button(label=label, style=style, row=row)
             btn.callback = cb

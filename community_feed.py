@@ -56,7 +56,8 @@ _JUNK_TITLE_RE = re.compile(
 FEED_TAG_SPECS: dict[str, tuple[str, str]] = {
     "free": ("Free Games", "🎁"),
     "deal": ("Steam Deals", "🔥"),
-    "movie": ("Movies", "🎬"),
+    "movie": ("Watch at Home", "🍿"),
+    "theater": ("In Theaters", "🎟️"),
 }
 
 TMDB_GENRES: dict[str, int] = {
@@ -482,15 +483,22 @@ def filter_steam_deals(
     return free_cards, deal_cards
 
 
-def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | None:
-    """Build a natural, editorial movie card from a TMDB movie object (supports full detail payload)."""
+def build_movie_card(
+    movie: dict,
+    trailer_url: str | None = None,
+    *,
+    theater: bool = False,
+) -> FeedCard | None:
+    """Build a natural, editorial movie card from a TMDB movie object (Watch at Home or In Theaters)."""
     movie_id = movie.get("id")
     title = (movie.get("title") or "").strip()
     if not movie_id or not title:
         return None
     rating = float(movie.get("vote_average") or 0)
     votes = int(movie.get("vote_count") or 0)
-    if rating < config.MOVIE_MIN_RATING or votes < config.MOVIE_MIN_VOTES:
+    min_rating = max(6.8, config.MOVIE_MIN_RATING - 0.2) if theater else config.MOVIE_MIN_RATING
+    min_votes = min(150, config.MOVIE_MIN_VOTES) if theater else config.MOVIE_MIN_VOTES
+    if rating < min_rating or votes < min_votes:
         return None
 
     overview = _first_sentence(movie.get("overview") or "", title=title, max_chars=220)
@@ -519,10 +527,13 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
 
     streaming: list[str] = []
     providers = ((movie.get("watch/providers") or {}).get("results") or {}).get("US") or {}
-    for p in providers.get("flatrate") or []:
-        pname = (p.get("provider_name") or "").strip()
-        if pname and pname not in streaming:
-            streaming.append(pname)
+    for bucket in ("flatrate", "free", "ads", "rent"):
+        for p in providers.get(bucket) or []:
+            pname = (p.get("provider_name") or "").strip()
+            if pname and pname not in streaming:
+                streaming.append(pname)
+        if streaming and bucket in ("flatrate", "free"):
+            break
 
     if not trailer_url:
         for v in (movie.get("videos") or {}).get("results") or []:
@@ -530,11 +541,12 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
                 trailer_url = f"https://www.youtube.com/watch?v={v['key']}"
                 break
 
+    kind = "theater" if theater else "movie"
     return FeedCard(
-        item_key=f"tmdb-movie:{movie_id}",
-        kind="movie",
+        item_key=f"tmdb-{kind}:{movie_id}",
+        kind=kind,
         title=f"{title} ({year})" if year else title,
-        subtitle="Movie Pick",
+        subtitle="In Theaters" if theater else "Watch at Home",
         description=overview,
         url=url,
         rating_ten=rating,
@@ -544,10 +556,10 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
         runtime_min=runtime_min,
         genre_label=" · ".join(gnames[:3]),
         director=director,
-        streaming=streaming[:3],
+        streaming=[] if theater else streaming[:3],
         image_url=image_url,
-        color=0xF59E0B,
-        tag_name="Movies",
+        color=0xA855F7 if theater else 0xF59E0B,
+        tag_name="In Theaters" if theater else "Watch at Home",
         cta_label="Details",
         extra_url=trailer_url,
         extra_label="Trailer" if trailer_url else None,
@@ -628,10 +640,12 @@ def _format_movie_embed(card: FeedCard) -> discord.Embed:
         lines.append("  ·  ".join(stat_bits))
 
     extra_bits: list[str] = []
+    if card.kind == "theater":
+        extra_bits.append("🎟️ **Now in Theaters**")
     if card.director:
         extra_bits.append(f"Dir. **{card.director}**")
     if card.streaming:
-        extra_bits.append("Stream: **" + ", ".join(card.streaming) + "**")
+        extra_bits.append("Watch: **" + ", ".join(card.streaming) + "**")
     if extra_bits:
         lines.append("  ·  ".join(extra_bits))
 
@@ -653,7 +667,7 @@ def build_single_post(
     include_reacts: bool = True,
 ) -> tuple[str, str | None, list[discord.Embed], discord.ui.View]:
     """Build a natural, engaging single-item post with persistent interactive buttons."""
-    if card.kind == "movie":
+    if card.kind in ("movie", "theater"):
         embed = _format_movie_embed(card)
     else:
         meta = _clean_meta_line(card, store_emojis)
@@ -690,7 +704,7 @@ def build_single_post(
         )
 
     if include_reacts:
-        if card.kind == "movie":
+        if card.kind in ("movie", "theater"):
             view.add_item(FeedReactButton("watch", card.item_key))
             view.add_item(FeedReactButton("worth", card.item_key))
         else:
@@ -1073,23 +1087,50 @@ class CommunityFeedCog(commands.Cog):
             return None
 
     async def fetch_curated_movies(
-        self, genre_id: int | None = None, limit: int = 8
+        self,
+        genre_id: int | None = None,
+        limit: int = 8,
+        *,
+        theater: bool = False,
     ) -> list[FeedCard]:
+        """Fetch curated movies: watch-at-home streaming/digital (default) OR currently in theaters."""
         auth = self._tmdb_auth()
         if not auth:
             return []
         headers, base_params = auth
         http = await self._http()
-        since = (datetime.now(timezone.utc) - timedelta(days=150)).strftime("%Y-%m-%d")
-        params: dict[str, str] = {
-            **base_params,
-            "language": "en-US",
-            "sort_by": "popularity.desc",
-            "include_adult": "false",
-            "primary_release_date.gte": since,
-            "vote_count.gte": str(config.MOVIE_MIN_VOTES),
-            "vote_average.gte": str(config.MOVIE_MIN_RATING),
-        }
+        now = datetime.now(timezone.utc)
+
+        if theater:
+            since = (now - timedelta(days=60)).strftime("%Y-%m-%d")
+            until = now.strftime("%Y-%m-%d")
+            params: dict[str, str] = {
+                **base_params,
+                "language": "en-US",
+                "region": "US",
+                "sort_by": "popularity.desc",
+                "include_adult": "false",
+                "with_release_type": "3",  # Theatrical
+                "release_date.gte": since,
+                "release_date.lte": until,
+                "vote_count.gte": str(min(150, config.MOVIE_MIN_VOTES)),
+                "vote_average.gte": str(max(6.8, config.MOVIE_MIN_RATING - 0.2)),
+            }
+        else:
+            # Watch at home NOW: streaming subscription / free / digital release (NOT theater-only!)
+            since = (now - timedelta(days=240)).strftime("%Y-%m-%d")
+            params = {
+                **base_params,
+                "language": "en-US",
+                "watch_region": "US",
+                "with_watch_monetization_types": "flatrate|free|ads|rent",
+                "with_release_type": "4|5",  # Digital / Physical home release
+                "sort_by": "popularity.desc",
+                "include_adult": "false",
+                "primary_release_date.gte": since,
+                "vote_count.gte": str(config.MOVIE_MIN_VOTES),
+                "vote_average.gte": str(config.MOVIE_MIN_RATING),
+            }
         if genre_id:
             params["with_genres"] = str(genre_id)
         try:
@@ -1100,16 +1141,22 @@ class CommunityFeedCog(commands.Cog):
                     return []
                 data = await resp.json()
         except Exception as exc:
-            log.warning("TMDB discover failed: %s", exc)
+            log.warning("TMDB discover (%s) failed: %s", "theater" if theater else "home", exc)
             return []
 
         cards: list[FeedCard] = []
-        for m in (data.get("results") or [])[:limit]:
+        for m in (data.get("results") or [])[: limit + 4]:
+            if len(cards) >= limit:
+                break
             mid = m.get("id")
             full = await self._fetch_tmdb_movie_details(int(mid)) if mid else None
-            card = build_movie_card(full or m)
-            if card:
-                cards.append(card)
+            card = build_movie_card(full or m, theater=theater)
+            if not card:
+                continue
+            # For Watch at Home, prefer movies with confirmed home streaming/digital providers
+            if not theater and full and not card.streaming:
+                continue
+            cards.append(card)
         return cards
 
     # --- Forum / Text posting & 15-day auto-cleanup ---
@@ -1190,7 +1237,12 @@ class CommunityFeedCog(commands.Cog):
         return False, None
 
     async def run_feed_for_guild(
-        self, guild_id: int, channel_id: int, only_kind: str = "all"
+        self,
+        guild_id: int,
+        channel_id: int,
+        only_kind: str = "all",
+        *,
+        manual: bool = False,
     ) -> int:
         guild = self.bot.get_guild(guild_id)
         if not guild:
@@ -1235,7 +1287,7 @@ class CommunityFeedCog(commands.Cog):
         # 2) Standout Steam Deals
         if only_kind in ("all", "deals"):
             recent_deals = db.count_community_feed_recent(guild_id, "deal", hours=24)
-            if recent_deals < config.STEAM_DEAL_MAX_PER_DAY or only_kind == "deals":
+            if manual or only_kind == "deals" or recent_deals < config.STEAM_DEAL_MAX_PER_DAY:
                 _, steam_deals = await self.fetch_steam_curated()
                 new_deals: list[FeedCard] = []
                 for c in steam_deals:
@@ -1262,21 +1314,48 @@ class CommunityFeedCog(commands.Cog):
                             )
                         posted += len(new_deals)
 
-        # 3) Curated Movie Pick (auto-posts Friday evening/weekend; manual anytime)
+        # 3) Watch at Home Movie Pick (streaming/digital — auto-posts Friday evening; manual anytime!)
         if only_kind in ("all", "movies") and self._tmdb_auth():
             allow_auto = is_movie_night_window(now)
             interval_hours = config.MOVIE_POST_INTERVAL_DAYS * 24
             recent_movies = db.count_community_feed_recent(
                 guild_id, "movie", hours=interval_hours
             )
-            if only_kind == "movies" or (allow_auto and recent_movies == 0):
-                movies = await self.fetch_curated_movies(limit=8)
+            if manual or only_kind == "movies" or (allow_auto and recent_movies == 0):
+                movies = await self.fetch_curated_movies(limit=10, theater=False)
                 for card in movies:
                     if await self._is_already_live(guild, channel, card.item_key):
                         continue
                     title, content, embeds, view = build_single_post(card, store_emojis=emojis)
                     ok, tid = await self._send_showcase(
                         channel, "movie", title, content, embeds, view
+                    )
+                    if ok:
+                        db.mark_community_feed_posted(
+                            guild_id,
+                            card.item_key,
+                            card.kind,
+                            card.title,
+                            thread_id=tid,
+                            channel_id=channel.id,
+                        )
+                        posted += 1
+                        break
+
+        # 4) In Theaters Movie Pick (separate cinema category — auto-posts 1/week on weekend; manual anytime!)
+        if only_kind in ("all", "theater") and self._tmdb_auth():
+            allow_auto = is_movie_night_window(now)
+            recent_theater = db.count_community_feed_recent(
+                guild_id, "theater", hours=7 * 24
+            )
+            if manual or only_kind == "theater" or (allow_auto and recent_theater == 0):
+                theater_movies = await self.fetch_curated_movies(limit=10, theater=True)
+                for card in theater_movies:
+                    if await self._is_already_live(guild, channel, card.item_key):
+                        continue
+                    title, content, embeds, view = build_single_post(card, store_emojis=emojis)
+                    ok, tid = await self._send_showcase(
+                        channel, "theater", title, content, embeds, view
                     )
                     if ok:
                         db.mark_community_feed_posted(
@@ -1400,10 +1479,11 @@ class CommunityFeedCog(commands.Cog):
     @feed_group.command(name="now", description="Immediately check and post any new curated picks")
     @app_commands.choices(
         kind=[
-            app_commands.Choice(name="All", value="all"),
+            app_commands.Choice(name="All categories", value="all"),
             app_commands.Choice(name="Free Games (Epic + Steam)", value="free"),
             app_commands.Choice(name="Standout Steam Deals", value="deals"),
-            app_commands.Choice(name="Curated Movie", value="movies"),
+            app_commands.Choice(name="Watch at Home Movie", value="movies"),
+            app_commands.Choice(name="In Theaters Movie", value="theater"),
         ]
     )
     async def feed_now(
@@ -1419,7 +1499,9 @@ class CommunityFeedCog(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        count = await self.run_feed_for_guild(interaction.guild.id, ch_id, only_kind=kind)
+        count = await self.run_feed_for_guild(
+            interaction.guild.id, ch_id, only_kind=kind, manual=True
+        )
         await interaction.followup.send(
             f"Posted **{count}** new curated item(s) to <#{ch_id}>."
             if count
@@ -1454,13 +1536,20 @@ class CommunityFeedCog(commands.Cog):
         )
 
     @app_commands.command(
-        name="movie", description="Get a curated high-rated recent movie recommendation"
+        name="movie", description="Get a curated high-rated movie to watch at home or in theaters"
     )
     @app_commands.choices(
-        genre=[app_commands.Choice(name=k.title(), value=k) for k in TMDB_GENRES]
+        where=[
+            app_commands.Choice(name="Watch at Home (Streaming / Digital)", value="home"),
+            app_commands.Choice(name="In Theaters Now", value="theater"),
+        ],
+        genre=[app_commands.Choice(name=k.title(), value=k) for k in TMDB_GENRES],
     )
     async def movie_cmd(
-        self, interaction: discord.Interaction, genre: str | None = None
+        self,
+        interaction: discord.Interaction,
+        where: str = "home",
+        genre: str | None = None,
     ) -> None:
         if not self._tmdb_auth():
             await interaction.response.send_message(
@@ -1470,10 +1559,12 @@ class CommunityFeedCog(commands.Cog):
             return
         await interaction.response.defer()
         genre_id = TMDB_GENRES.get(genre) if genre else None
-        movies = await self.fetch_curated_movies(genre_id=genre_id, limit=12)
+        movies = await self.fetch_curated_movies(
+            genre_id=genre_id, limit=12, theater=(where == "theater")
+        )
         if not movies:
             await interaction.followup.send(
-                "Couldn't find a recent high-rated movie matching that filter right now."
+                "Couldn't find a high-rated movie matching that filter right now."
             )
             return
         random.shuffle(movies)

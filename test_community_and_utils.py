@@ -1,0 +1,151 @@
+"""Unit tests for curated Community Feed quality filters and Utilities."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+from community_feed import build_movie_card, filter_steam_deals, parse_epic_free_games
+from database import Database
+from utilities import parse_when
+
+
+def test_epic_free_filters_dlc_and_inactive():
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=timezone.utc)
+    payload = {
+        "data": {
+            "Catalog": {
+                "searchStore": {
+                    "elements": [
+                        {
+                            "id": "good-1",
+                            "title": "Hades",
+                            "offerType": "BASE_GAME",
+                            "description": "Defy the god of the dead.",
+                            "price": {"totalPrice": {"originalPrice": 2499, "discountPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": "2026-12-24T16:00:00.000Z",
+                                                "endDate": "2026-12-31T16:00:00.000Z",
+                                                "discountSetting": {"discountPercentage": 0},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                        },
+                        {
+                            "id": "junk-dlc",
+                            "title": "Random Game Starter Pack DLC",
+                            "offerType": "BASE_GAME",
+                            "price": {"totalPrice": {"originalPrice": 999, "discountPrice": 0}},
+                            "promotions": {
+                                "promotionalOffers": [
+                                    {
+                                        "promotionalOffers": [
+                                            {
+                                                "startDate": "2026-12-24T16:00:00.000Z",
+                                                "endDate": "2026-12-31T16:00:00.000Z",
+                                                "discountSetting": {"discountPercentage": 0},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                        },
+                    ]
+                }
+            }
+        }
+    }
+    cards = parse_epic_free_games(payload, now=now)
+    assert [c.title for c in cards] == ["Hades"]
+
+
+def test_steam_deals_strict_quality_bar():
+    raw = [
+        # High-rated freebie -> kept
+        {
+            "title": "Portal",
+            "steamAppID": "400",
+            "salePrice": "0.00",
+            "normalPrice": "9.99",
+            "savings": "100",
+            "steamRatingPercent": "98",
+            "steamRatingCount": "120000",
+            "steamRatingText": "Overwhelmingly Positive",
+        },
+        # Low-rated shovelware freebie -> dropped
+        {
+            "title": "Asset Flip 99",
+            "steamAppID": "999999",
+            "salePrice": "0.00",
+            "normalPrice": "4.99",
+            "savings": "100",
+            "steamRatingPercent": "42",
+            "steamRatingCount": "30",
+        },
+        # Standout deal -> kept
+        {
+            "title": "The Witcher 3: Wild Hunt",
+            "steamAppID": "292030",
+            "salePrice": "3.99",
+            "normalPrice": "39.99",
+            "savings": "90",
+            "steamRatingPercent": "96",
+            "steamRatingCount": "700000",
+            "steamRatingText": "Overwhelmingly Positive",
+        },
+        # Weak discount -> dropped
+        {
+            "title": "Mild Sale Game",
+            "steamAppID": "12345",
+            "salePrice": "24.99",
+            "normalPrice": "29.99",
+            "savings": "17",
+            "steamRatingPercent": "90",
+            "steamRatingCount": "5000",
+        },
+    ]
+    free_cards, deal_cards = filter_steam_deals(raw)
+    assert [c.title for c in free_cards] == ["Portal"]
+    assert [c.title for c in deal_cards] == ["The Witcher 3: Wild Hunt"]
+
+
+def test_movie_quality_bar():
+    good = build_movie_card(
+        {
+            "id": 101,
+            "title": "Dune: Part Two",
+            "vote_average": 8.2,
+            "vote_count": 4500,
+            "overview": "Paul Atreides unites with the Fremen.",
+            "release_date": "2026-10-15",
+        }
+    )
+    bad = build_movie_card(
+        {
+            "id": 102,
+            "title": "Mediocre Flick",
+            "vote_average": 5.9,
+            "vote_count": 400,
+            "overview": "Forgettable.",
+            "release_date": "2026-10-15",
+        }
+    )
+    assert good is not None and good.item_key == "tmdb-movie:101"
+    assert bad is None
+
+
+def test_parse_when_and_db_reminders(tmp_path: Path):
+    now = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+    dt = parse_when("in 2h 30m", now_utc=now)
+    assert dt == datetime(2026, 12, 26, 20, 30, tzinfo=timezone.utc)
+
+    db = Database(tmp_path / "test.db")
+    rid = db.add_reminder(1, 2, 3, "Grab Epic freebie", dt.isoformat(), dm=False)
+    assert len(db.list_user_reminders(1, 3)) == 1
+    assert len(db.list_due_reminders(datetime(2026, 12, 26, 20, 31, tzinfo=timezone.utc).isoformat())) == 1
+    assert db.cancel_reminder(rid, 3) is True
+    assert db.list_user_reminders(1, 3) == []

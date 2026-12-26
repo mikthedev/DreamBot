@@ -41,6 +41,8 @@ from panel import PanelCog
 from anniversary import AnniversaryCog
 from ai import AICog
 from voice_ai import VoiceAICog
+from community_feed import CommunityFeedCog
+from utilities import UtilitiesCog
 from play_together import (
     PlayExpandInButton,
     PlayExpandMaybeButton,
@@ -251,6 +253,8 @@ class DreamTeamBot(commands.Bot):
         await self.add_cog(AICog(self))
         await self.add_cog(VoiceAICog(self))
         await self.add_cog(PlayTogetherCog(self))
+        await self.add_cog(CommunityFeedCog(self))
+        await self.add_cog(UtilitiesCog(self))
         if config.PLAY_PRESENCE_INTENT:
             log.info("Play together: Presence Intent on — tracking game activity")
         else:

@@ -145,3 +145,19 @@ PLAY_VOICE_SAMPLE_MINUTES = max(1, int(os.getenv("PLAY_VOICE_SAMPLE_MINUTES", "5
 PLAY_REMIND_MINUTES = max(5, int(os.getenv("PLAY_REMIND_MINUTES", "60")))
 PLAY_EXPAND_MAX = max(1, int(os.getenv("PLAY_EXPAND_MAX", "5")))
 PLAY_EXPAND_MIN_SCORE = max(0.1, float(os.getenv("PLAY_EXPAND_MIN_SCORE", "1.5")))
+
+# Community Feed — curated high-quality free games, Steam deals, and movies
+COMMUNITY_FEED_CHECK_HOURS = max(1, int(os.getenv("COMMUNITY_FEED_CHECK_HOURS", "4")))
+STEAM_FREE_MIN_RATING = max(50, int(os.getenv("STEAM_FREE_MIN_RATING", "75")))
+STEAM_FREE_MIN_REVIEWS = max(0, int(os.getenv("STEAM_FREE_MIN_REVIEWS", "200")))
+STEAM_DEAL_MIN_DISCOUNT = max(50, int(os.getenv("STEAM_DEAL_MIN_DISCOUNT", "70")))
+STEAM_DEAL_MIN_RATING = max(70, int(os.getenv("STEAM_DEAL_MIN_RATING", "85")))
+STEAM_DEAL_MIN_REVIEWS = max(100, int(os.getenv("STEAM_DEAL_MIN_REVIEWS", "1500")))
+STEAM_DEAL_MIN_ORIG_USD = max(5.0, float(os.getenv("STEAM_DEAL_MIN_ORIG_USD", "14.99")))
+STEAM_DEAL_MAX_PER_DAY = max(1, int(os.getenv("STEAM_DEAL_MAX_PER_DAY", "1")))
+
+# Curated Movies (free TMDB API key: https://www.themoviedb.org/settings/api)
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+MOVIE_MIN_RATING = max(5.0, float(os.getenv("MOVIE_MIN_RATING", "7.2")))
+MOVIE_MIN_VOTES = max(50, int(os.getenv("MOVIE_MIN_VOTES", "250")))
+MOVIE_POST_INTERVAL_DAYS = max(1, int(os.getenv("MOVIE_POST_INTERVAL_DAYS", "3")))

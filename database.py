@@ -109,6 +109,34 @@ class Database:
             self._ensure_column(conn, "guild_settings", "ow_meta_last_posted_at", "TEXT")
             self._ensure_column(conn, "guild_settings", "ow_news_channel_id", "INTEGER")
             self._ensure_column(conn, "guild_settings", "ow_news_seeded", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "guild_settings", "community_feed_channel_id", "INTEGER")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS community_feed_posts (
+                    guild_id INTEGER NOT NULL,
+                    item_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    posted_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (guild_id, item_key)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    message TEXT NOT NULL,
+                    due_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    dm INTEGER NOT NULL DEFAULT 0,
+                    done INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ow_news_posts (
@@ -2178,3 +2206,138 @@ class Database:
                 (suggestion_id,),
             ).fetchall()
         return {int(row["user_id"]) for row in rows}
+
+    # --- Community Feed (curated free games, deals, movies) ---
+
+    def get_community_feed_channel(self, guild_id: int) -> int | None:
+        settings = self.get_guild_settings(guild_id)
+        if not settings or not settings["community_feed_channel_id"]:
+            return None
+        return int(settings["community_feed_channel_id"])
+
+    def set_community_feed_channel(self, guild_id: int, channel_id: int | None) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO guild_settings (guild_id, community_feed_channel_id)
+                VALUES (?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    community_feed_channel_id = excluded.community_feed_channel_id
+                """,
+                (guild_id, channel_id),
+            )
+
+    def list_community_feed_guilds(self) -> list[tuple[int, int]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT guild_id, community_feed_channel_id
+                FROM guild_settings
+                WHERE community_feed_channel_id IS NOT NULL
+                """
+            ).fetchall()
+        return [(int(r["guild_id"]), int(r["community_feed_channel_id"])) for r in rows]
+
+    def was_community_feed_posted(self, guild_id: int, item_key: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM community_feed_posts
+                WHERE guild_id = ? AND item_key = ?
+                """,
+                (guild_id, item_key),
+            ).fetchone()
+        return row is not None
+
+    def mark_community_feed_posted(
+        self, guild_id: int, item_key: str, kind: str, title: str
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO community_feed_posts (guild_id, item_key, kind, title)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, item_key) DO NOTHING
+                """,
+                (guild_id, item_key, kind, title),
+            )
+
+    def count_community_feed_recent(
+        self, guild_id: int, kind: str, hours: int
+    ) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM community_feed_posts
+                WHERE guild_id = ?
+                  AND kind = ?
+                  AND posted_at >= datetime('now', ?)
+                """,
+                (guild_id, kind, f"-{max(1, int(hours))} hours"),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    # --- Reminders ---
+
+    def add_reminder(
+        self,
+        guild_id: int,
+        channel_id: int,
+        user_id: int,
+        message: str,
+        due_at_iso: str,
+        dm: bool = False,
+    ) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO reminders (guild_id, channel_id, user_id, message, due_at, dm)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, channel_id, user_id, message, due_at_iso, 1 if dm else 0),
+            )
+            return int(cur.lastrowid)
+
+    def list_user_reminders(self, guild_id: int, user_id: int) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, channel_id, message, due_at, dm
+                FROM reminders
+                WHERE guild_id = ? AND user_id = ? AND done = 0
+                ORDER BY due_at ASC
+                LIMIT 20
+                """,
+                (guild_id, user_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cancel_reminder(self, reminder_id: int, user_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE reminders SET done = 1
+                WHERE id = ? AND user_id = ? AND done = 0
+                """,
+                (reminder_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def list_due_reminders(self, now_iso: str) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, guild_id, channel_id, user_id, message, due_at, created_at, dm
+                FROM reminders
+                WHERE done = 0 AND due_at <= ?
+                ORDER BY due_at ASC
+                LIMIT 50
+                """,
+                (now_iso,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_reminder_done(self, reminder_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE reminders SET done = 1 WHERE id = ?", (reminder_id,))

@@ -96,10 +96,11 @@ def test_fancy_showcase_bundles_multiple_free_games():
             },
         ]
         free_cards, _ = filter_steam_deals(raw)
-        title, embeds, view = build_showcase_list_post(free_cards, kind="free")
+        title, content, embeds, view = build_showcase_list_post(free_cards, kind="free")
         assert "Portal" in title and "Hades" in title
-        # 1 overview header + 2 individual cover-art cards
-        assert len(embeds) == 3
+        assert content and "Free Games" in content
+        # 1 visual card per game — NO duplicate summary embed!
+        assert len(embeds) == 2
         assert len(view.children) == 2
 
     asyncio.run(check())

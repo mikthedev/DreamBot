@@ -1810,6 +1810,15 @@ class AdminHubView(discord.ui.View):
         async def post_movies(inter: discord.Interaction) -> None:
             await run_kind(inter, "movies")
 
+        async def reset_history(inter: discord.Interaction) -> None:
+            if not await self._admin_ok(inter):
+                return
+            cleared = self.bot.db.clear_community_feed_history(self.guild_id)
+            await inter.response.send_message(
+                f"Cleared **{cleared}** posted item(s) from feed history — you can repost them now.",
+                ephemeral=True,
+            )
+
         async def disable_feed(inter: discord.Interaction) -> None:
             if not await self._admin_ok(inter):
                 return
@@ -1825,6 +1834,7 @@ class AdminHubView(discord.ui.View):
             ("Free Games", discord.ButtonStyle.primary, post_free, 2),
             ("Standout Deal", discord.ButtonStyle.primary, post_deals, 2),
             ("Movie Pick", discord.ButtonStyle.primary, post_movies, 2),
+            ("Reset history", discord.ButtonStyle.secondary, reset_history, 3),
             ("Disable feed", discord.ButtonStyle.danger, disable_feed, 3),
         ):
             btn = discord.ui.Button(label=label, style=style, row=row)

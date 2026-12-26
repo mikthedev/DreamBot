@@ -117,11 +117,13 @@ class Database:
                     item_key TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     title TEXT NOT NULL,
+                    thread_id INTEGER,
                     posted_at TEXT NOT NULL DEFAULT (datetime('now')),
                     PRIMARY KEY (guild_id, item_key)
                 )
                 """
             )
+            self._ensure_column(conn, "community_feed_posts", "thread_id", "INTEGER")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS reminders (
@@ -2238,29 +2240,58 @@ class Database:
             ).fetchall()
         return [(int(r["guild_id"]), int(r["community_feed_channel_id"])) for r in rows]
 
-    def was_community_feed_posted(self, guild_id: int, item_key: str) -> bool:
+    def get_community_feed_post(self, guild_id: int, item_key: str) -> dict | None:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT 1 FROM community_feed_posts
+                SELECT item_key, kind, title, thread_id, posted_at
+                FROM community_feed_posts
                 WHERE guild_id = ? AND item_key = ?
                 """,
                 (guild_id, item_key),
             ).fetchone()
-        return row is not None
+        return dict(row) if row else None
+
+    def was_community_feed_posted(self, guild_id: int, item_key: str) -> bool:
+        return self.get_community_feed_post(guild_id, item_key) is not None
 
     def mark_community_feed_posted(
-        self, guild_id: int, item_key: str, kind: str, title: str
+        self,
+        guild_id: int,
+        item_key: str,
+        kind: str,
+        title: str,
+        thread_id: int | None = None,
     ) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO community_feed_posts (guild_id, item_key, kind, title)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(guild_id, item_key) DO NOTHING
+                INSERT INTO community_feed_posts (guild_id, item_key, kind, title, thread_id)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, item_key) DO UPDATE SET
+                    thread_id = COALESCE(excluded.thread_id, community_feed_posts.thread_id),
+                    posted_at = datetime('now')
                 """,
-                (guild_id, item_key, kind, title),
+                (guild_id, item_key, kind, title, thread_id),
             )
+
+    def unmark_community_feed_posted(self, guild_id: int, item_key: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM community_feed_posts
+                WHERE guild_id = ? AND item_key = ?
+                """,
+                (guild_id, item_key),
+            )
+
+    def clear_community_feed_history(self, guild_id: int) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM community_feed_posts WHERE guild_id = ?",
+                (guild_id,),
+            )
+            return cur.rowcount
 
     def count_community_feed_recent(
         self, guild_id: int, kind: str, hours: int

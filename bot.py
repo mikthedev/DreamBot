@@ -41,7 +41,7 @@ from panel import PanelCog
 from anniversary import AnniversaryCog
 from ai import AICog
 from voice_ai import VoiceAICog
-from community_feed import CommunityFeedCog
+from community_feed import CommunityFeedCog, FeedReactButton
 from utilities import UtilitiesCog
 from play_together import (
     PlayExpandInButton,
@@ -238,7 +238,10 @@ class DreamTeamBot(commands.Bot):
         self.add_view(PlayRsvpView())
         self.add_view(MusicControlsView())
         self.add_dynamic_items(
-            PlayExpandInButton, PlayExpandMaybeButton, PlayExpandNopeButton
+            PlayExpandInButton,
+            PlayExpandMaybeButton,
+            PlayExpandNopeButton,
+            FeedReactButton,
         )
         await self.add_cog(WelcomeCog(self))
         await self.add_cog(BirthdayCog(self))

@@ -102,9 +102,38 @@ def test_fancy_showcase_bundles_multiple_free_games():
         assert "Portal" in title and "Hades" in title
         assert content is None  # clean editorial cards without spammy top content
         assert len(embeds) == 2
-        assert len(view.children) == 2
+        # 2 store link buttons + 1 persistent Claimed counter button
+        assert len(view.children) == 3
 
     asyncio.run(check())
+
+
+def test_movie_rich_metadata_and_reactions(tmp_path: Path):
+    card = build_movie_card(
+        {
+            "id": 693134,
+            "title": "Dune: Part Two",
+            "tagline": "Long live the fighters.",
+            "runtime": 166,
+            "vote_average": 8.2,
+            "vote_count": 4500,
+            "overview": "Follow the mythic journey of Paul Atreides. He unites with the Fremen.",
+            "release_date": "2026-10-15",
+            "genres": [{"name": "Sci-Fi"}, {"name": "Adventure"}],
+            "credits": {"crew": [{"job": "Director", "name": "Denis Villeneuve"}]},
+            "watch/providers": {"results": {"US": {"flatrate": [{"provider_name": "Max"}]}}},
+        }
+    )
+    assert card is not None
+    assert card.tagline == "Long live the fighters."
+    assert card.director == "Denis Villeneuve"
+    assert card.streaming == ["Max"]
+
+    db = Database(tmp_path / "reacts.db")
+    added, cnt = db.toggle_community_feed_reaction(1, card.item_key, "watch", 42)
+    assert added is True and cnt == 1
+    added2, cnt2 = db.toggle_community_feed_reaction(1, card.item_key, "watch", 42)
+    assert added2 is False and cnt2 == 0
 
 
 def test_holiday_season_and_15day_auto_delete(tmp_path: Path):

@@ -132,6 +132,18 @@ class Database:
             self._ensure_column(conn, "community_feed_posts", "deleted_at", "TEXT")
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS community_feed_reactions (
+                    guild_id INTEGER NOT NULL,
+                    item_key TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (guild_id, item_key, action, user_id)
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     guild_id INTEGER NOT NULL,
@@ -2333,6 +2345,58 @@ class Database:
                 (guild_id,),
             )
             return cur.rowcount
+
+    def toggle_community_feed_reaction(
+        self, guild_id: int, item_key: str, action: str, user_id: int
+    ) -> tuple[bool, int]:
+        """Toggle a user's button vote (claim/play/watch/worth) and return (is_now_on, total_count)."""
+        with self.connect() as conn:
+            exists = conn.execute(
+                """
+                SELECT 1 FROM community_feed_reactions
+                WHERE guild_id = ? AND item_key = ? AND action = ? AND user_id = ?
+                """,
+                (guild_id, item_key, action, user_id),
+            ).fetchone()
+            if exists:
+                conn.execute(
+                    """
+                    DELETE FROM community_feed_reactions
+                    WHERE guild_id = ? AND item_key = ? AND action = ? AND user_id = ?
+                    """,
+                    (guild_id, item_key, action, user_id),
+                )
+                added = False
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO community_feed_reactions (guild_id, item_key, action, user_id)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (guild_id, item_key, action, user_id),
+                )
+                added = True
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM community_feed_reactions
+                WHERE guild_id = ? AND item_key = ? AND action = ?
+                """,
+                (guild_id, item_key, action),
+            ).fetchone()
+            return added, int(row["n"]) if row else 0
+
+    def count_community_feed_reactions(
+        self, guild_id: int, item_key: str, action: str
+    ) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM community_feed_reactions
+                WHERE guild_id = ? AND item_key = ? AND action = ?
+                """,
+                (guild_id, item_key, action),
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     def count_community_feed_recent(
         self, guild_id: int, kind: str, hours: int

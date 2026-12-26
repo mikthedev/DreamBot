@@ -1531,7 +1531,7 @@ class CommunityFeedCog(commands.Cog):
         is_theater = vibe == "theater"
         is_gem = vibe in ("gem", "classic", "mindbender")
 
-        page = str(random.randint(1, 4)) if is_gem else "1"
+        page = str(random.randint(1, 2)) if is_gem else "1"
         params: dict[str, str] = {
             **base_params,
             "language": "en-US",
@@ -1620,6 +1620,14 @@ class CommunityFeedCog(commands.Cog):
                 if resp.status != 200:
                     return []
                 data = await resp.json()
+            # If random page > 1 was past total_pages, fall back cleanly to page 1
+            if not (data.get("results") or []) and params.get("page") != "1":
+                params["page"] = "1"
+                async with http.get(
+                    f"{TMDB_API_BASE}/discover/movie", params=params, headers=headers
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
         except Exception as exc:
             log.warning("TMDB discover (%s) failed: %s", vibe, exc)
             return []
@@ -1657,7 +1665,7 @@ class CommunityFeedCog(commands.Cog):
             "vote_count.gte": "300",
             "vote_average.gte": "7.7",
             "first_air_date.gte": "2016-01-01",
-            "page": str(random.randint(1, 3)),
+            "page": str(random.randint(1, 2)),
         }
         if genre_id:
             params["with_genres"] = str(genre_id)
@@ -1670,6 +1678,13 @@ class CommunityFeedCog(commands.Cog):
                 if resp.status != 200:
                     return []
                 data = await resp.json()
+            if not (data.get("results") or []) and params.get("page") != "1":
+                params["page"] = "1"
+                async with http.get(
+                    f"{TMDB_API_BASE}/discover/tv", params=params, headers=headers
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
         except Exception as exc:
             log.warning("TMDB discover tv failed: %s", exc)
             return []

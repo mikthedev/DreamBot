@@ -1,4 +1,11 @@
-"""Curated Community Feed — high-quality Free Games (Steam & Epic), standout Deals, and Movies."""
+"""Curated Community Feed — high-quality Free Games (Epic & Steam), standout Deals, and Movies.
+
+Designed primarily for Discord Forum channels (with full Text channel support):
+- Monitors Epic Games freebies (with Steam/Metacritic rating enrichment + upcoming teasers)
+- Monitors Steam free-to-keep & standout deals with strict anti-shovelware thresholds
+- Bundles multiple free games or deals into one fancy showcase post (overview + art cards + claim buttons)
+- Recommends high-rated recent movies via TMDB when TMDB_API_KEY is configured
+"""
 
 from __future__ import annotations
 
@@ -36,6 +43,12 @@ _JUNK_TITLE_RE = re.compile(
     re.I,
 )
 
+FEED_TAG_SPECS: dict[str, tuple[str, str]] = {
+    "free": ("Free Games", "🎁"),
+    "deal": ("Steam Deals", "🔥"),
+    "movie": ("Movies", "🎬"),
+}
+
 TMDB_GENRES: dict[str, int] = {
     "action": 28,
     "adventure": 12,
@@ -61,21 +74,41 @@ class FeedCard:
     subtitle: str
     description: str
     url: str
+    store: str = ""
+    original_price: str = ""
+    sale_price: str = ""
+    discount_pct: int = 0
+    rating_pct: int | None = None
+    rating_count: int | None = None
+    rating_text: str = ""
+    ends_ts: int | None = None
     image_url: str | None = None
     color: int = 0x5865F2
-    tag_name: str = "Feed"
+    tag_name: str = "Free Games"
     fields: list[tuple[str, str, bool]] = field(default_factory=list)
     cta_label: str = "Open"
     extra_url: str | None = None
     extra_label: str | None = None
 
 
+@dataclass
+class UpcomingFreebie:
+    title: str
+    starts_ts: int
+
+
 def is_junk_title(title: str) -> bool:
     return bool(_JUNK_TITLE_RE.search(title or ""))
 
 
-def parse_epic_free_games(payload: dict, now: datetime | None = None) -> list[FeedCard]:
-    """Extract only currently active 100%-free full games from Epic's catalog."""
+def _norm_title(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
+
+
+def parse_epic_free_games(
+    payload: dict, now: datetime | None = None
+) -> tuple[list[FeedCard], list[UpcomingFreebie]]:
+    """Extract currently active 100%-free full games AND upcoming teasers from Epic's catalog."""
     now = now or datetime.now(timezone.utc)
     elements = (
         payload.get("data", {})
@@ -84,6 +117,8 @@ def parse_epic_free_games(payload: dict, now: datetime | None = None) -> list[Fe
         .get("elements", [])
     )
     cards: list[FeedCard] = []
+    upcoming: list[UpcomingFreebie] = []
+
     for item in elements:
         title = (item.get("title") or "").strip()
         if not title or is_junk_title(title):
@@ -91,6 +126,25 @@ def parse_epic_free_games(payload: dict, now: datetime | None = None) -> list[Fe
         offer_type = (item.get("offerType") or "").upper()
         if offer_type and offer_type not in ("BASE_GAME", "BUNDLE", "EDITION", "OTHERS"):
             continue
+
+        promotions = item.get("promotions") or {}
+        # Check upcoming free promos first for the "Coming next" teaser
+        for group in promotions.get("upcomingPromotionalOffers") or []:
+            for offer in group.get("promotionalOffers") or []:
+                pct = (offer.get("discountSetting") or {}).get("discountPercentage")
+                start_s = offer.get("startDate")
+                if pct != 0 or not start_s:
+                    continue
+                try:
+                    start_dt = datetime.fromisoformat(start_s.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if start_dt > now:
+                    upcoming.append(
+                        UpcomingFreebie(title=title, starts_ts=int(start_dt.timestamp()))
+                    )
+                    break
+
         price_info = item.get("price", {}).get("totalPrice", {})
         orig_price = int(price_info.get("originalPrice", 0) or 0)
         disc_price = int(price_info.get("discountPrice", -1))
@@ -98,10 +152,9 @@ def parse_epic_free_games(payload: dict, now: datetime | None = None) -> list[Fe
             continue
 
         # Must have an active promotional window right now
-        promos = (item.get("promotions") or {}).get("promotionalOffers") or []
         end_ts: int | None = None
         active = False
-        for group in promos:
+        for group in promotions.get("promotionalOffers") or []:
             for offer in group.get("promotionalOffers") or []:
                 pct = (offer.get("discountSetting") or {}).get("discountPercentage")
                 if pct != 0:
@@ -142,15 +195,12 @@ def parse_epic_free_games(payload: dict, now: datetime | None = None) -> list[Fe
                 if img.get("type") == "OfferImageWide":
                     break
         desc = (item.get("description") or "").strip()
-        if len(desc) > 260:
-            desc = desc[:257].rstrip() + "…"
-        orig_fmt = price_info.get("fmtPrice", {}).get("originalPrice") or f"${orig_price / 100:.2f}"
-        fields = [
-            ("Store", "Epic Games", True),
-            ("Price", f"~~{orig_fmt}~~ **FREE**", True),
-        ]
-        if end_ts:
-            fields.append(("Claim before", f"<t:{end_ts}:R>", True))
+        if len(desc) > 240:
+            desc = desc[:237].rstrip() + "…"
+        orig_fmt = (
+            price_info.get("fmtPrice", {}).get("originalPrice")
+            or f"${orig_price / 100:.2f}"
+        )
 
         cards.append(
             FeedCard(
@@ -158,16 +208,22 @@ def parse_epic_free_games(payload: dict, now: datetime | None = None) -> list[Fe
                 kind="free",
                 title=title,
                 subtitle="Free to Keep · Epic Games",
-                description=desc or "Free to claim and keep forever on Epic Games Store.",
+                description=desc or "Free to claim and keep forever on the Epic Games Store.",
                 url=url,
+                store="Epic Games",
+                original_price=orig_fmt,
+                sale_price="FREE",
+                discount_pct=100,
+                ends_ts=end_ts,
                 image_url=image_url,
                 color=0x22C55E,
-                tag_name="Free Game",
-                fields=fields,
+                tag_name="Free Games",
                 cta_label="Claim on Epic",
             )
         )
-    return cards
+
+    upcoming.sort(key=lambda u: u.starts_ts)
+    return cards, upcoming
 
 
 def filter_steam_deals(raw_deals: list[dict]) -> tuple[list[FeedCard], list[FeedCard]]:
@@ -208,22 +264,23 @@ def filter_steam_deals(raw_deals: list[dict]) -> tuple[list[FeedCard], list[Feed
                     kind="free",
                     title=title,
                     subtitle="Free to Keep · Steam",
-                    description=f"Highly rated Steam game (**{rating_pct}% {rating_text or 'Positive'}** from {rating_cnt:,} reviews) — currently 100% off to keep.",
+                    description=f"Rated **{rating_pct}% {rating_text or 'Positive'}** across {rating_cnt:,} Steam reviews — currently 100% off to keep forever.",
                     url=url,
+                    store="Steam",
+                    original_price=f"${normal:.2f}",
+                    sale_price="FREE",
+                    discount_pct=100,
+                    rating_pct=rating_pct,
+                    rating_count=rating_cnt,
+                    rating_text=rating_text,
                     image_url=image_url,
                     color=0x22C55E,
-                    tag_name="Free Game",
-                    fields=[
-                        ("Store", "Steam", True),
-                        ("Price", f"~~${normal:.2f}~~ **FREE**", True),
-                        ("Steam Rating", f"{rating_pct}% ({rating_cnt:,})", True),
-                    ],
+                    tag_name="Free Games",
                     cta_label="Claim on Steam",
                 )
             )
             continue
 
-        # Standout paid deals: high discount + high review score + high review volume + real base price
         if (
             savings >= config.STEAM_DEAL_MIN_DISCOUNT
             and normal >= config.STEAM_DEAL_MIN_ORIG_USD
@@ -238,20 +295,22 @@ def filter_steam_deals(raw_deals: list[dict]) -> tuple[list[FeedCard], list[Feed
                     subtitle=f"Standout Steam Deal · -{int(round(savings))}%",
                     description=f"**{rating_pct}% {rating_text or 'Very Positive'}** across {rating_cnt:,} Steam reviews.",
                     url=url,
+                    store="Steam",
+                    original_price=f"${normal:.2f}",
+                    sale_price=f"${sale:.2f}",
+                    discount_pct=int(round(savings)),
+                    rating_pct=rating_pct,
+                    rating_count=rating_cnt,
+                    rating_text=rating_text,
                     image_url=image_url,
                     color=0x38BDF8,
-                    tag_name="Steam Deal",
-                    fields=[
-                        ("Price", f"~~${normal:.2f}~~ **${sale:.2f}** (-{int(round(savings))}%)", True),
-                        ("Steam Rating", f"{rating_pct}% ({rating_cnt:,})", True),
-                    ],
+                    tag_name="Steam Deals",
                     cta_label="View on Steam",
                 )
             )
 
-    # Sort standout deals by combined quality (rating * log-ish volume + discount)
     deal_cards.sort(
-        key=lambda c: int(re.sub(r"[^\d]", "", c.fields[1][1].split("(")[0]) or 0),
+        key=lambda c: ((c.rating_pct or 0), c.discount_pct, (c.rating_count or 0)),
         reverse=True,
     )
     return free_cards, deal_cards
@@ -271,8 +330,8 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
     overview = (movie.get("overview") or "").strip()
     if not overview:
         return None
-    if len(overview) > 320:
-        overview = overview[:317].rstrip() + "…"
+    if len(overview) > 340:
+        overview = overview[:337].rstrip() + "…"
 
     release_date = (movie.get("release_date") or "").strip()
     year = release_date[:4] if len(release_date) >= 4 else "New"
@@ -281,7 +340,7 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
     url = f"https://www.themoviedb.org/movie/{movie_id}"
 
     fields = [
-        ("Rating", f"**{rating:.1f}/10** ({votes:,} votes)", True),
+        ("Rating", f"⭐ **{rating:.1f}/10** ({votes:,} votes)", True),
         ("Released", release_date or year, True),
     ]
     genres = movie.get("genres")
@@ -294,12 +353,12 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
         item_key=f"tmdb-movie:{movie_id}",
         kind="movie",
         title=f"{title} ({year})",
-        subtitle="Curated Movie Pick",
+        subtitle="🎬 Curated Movie Pick",
         description=overview,
         url=url,
         image_url=image_url,
         color=0xF59E0B,
-        tag_name="Movie Pick",
+        tag_name="Movies",
         fields=fields,
         cta_label="TMDB Details",
         extra_url=trailer_url,
@@ -307,7 +366,19 @@ def build_movie_card(movie: dict, trailer_url: str | None = None) -> FeedCard | 
     )
 
 
-def card_to_embed_and_view(card: FeedCard) -> tuple[discord.Embed, discord.ui.View]:
+def _rating_badge(card: FeedCard) -> str:
+    if card.rating_pct and card.rating_count:
+        label = f" {card.rating_text}" if card.rating_text else ""
+        return f"⭐ **{card.rating_pct}%**{label} ({card.rating_count:,})"
+    if card.rating_pct:
+        return f"⭐ **{card.rating_pct}%**"
+    return ""
+
+
+def build_single_post(
+    card: FeedCard, upcoming: list[UpcomingFreebie] | None = None
+) -> tuple[str, list[discord.Embed], discord.ui.View]:
+    """Build a polished single-item showcase (thread title, embeds, link buttons)."""
     embed = discord.Embed(
         title=card.title,
         description=card.description,
@@ -315,22 +386,149 @@ def card_to_embed_and_view(card: FeedCard) -> tuple[discord.Embed, discord.ui.Vi
         color=card.color,
     )
     embed.set_author(name=card.subtitle)
-    for name, value, inline in card.fields:
-        embed.add_field(name=name, value=value, inline=inline)
+
+    if card.kind in ("free", "deal"):
+        if card.store:
+            embed.add_field(name="Store", value=f"**{card.store}**", inline=True)
+        if card.original_price and card.sale_price:
+            pct_txt = f" (-{card.discount_pct}%)" if card.kind == "deal" else ""
+            embed.add_field(
+                name="Price",
+                value=f"~~{card.original_price}~~ **{card.sale_price}**{pct_txt}",
+                inline=True,
+            )
+        rbadge = _rating_badge(card)
+        if rbadge:
+            embed.add_field(name="Rating", value=rbadge, inline=True)
+        if card.ends_ts:
+            embed.add_field(name="Claim before", value=f"<t:{card.ends_ts}:R>", inline=True)
+    else:
+        for name, value, inline in card.fields:
+            embed.add_field(name=name, value=value, inline=inline)
+
     if card.image_url:
         embed.set_image(url=card.image_url)
 
+    if card.kind == "free" and upcoming:
+        next_line = " · ".join(f"{u.title}" for u in upcoming[:2])
+        embed.set_footer(text=f"Coming next on Epic: {next_line}")
+
     view = discord.ui.View()
-    view.add_item(discord.ui.Button(label=card.cta_label, url=card.url, style=discord.ButtonStyle.link))
+    view.add_item(
+        discord.ui.Button(label=card.cta_label, url=card.url, style=discord.ButtonStyle.link)
+    )
     if card.extra_url and card.extra_label:
         view.add_item(
-            discord.ui.Button(label=card.extra_label, url=card.extra_url, style=discord.ButtonStyle.link)
+            discord.ui.Button(
+                label=card.extra_label, url=card.extra_url, style=discord.ButtonStyle.link
+            )
         )
-    return embed, view
+
+    if card.kind == "free":
+        thread_title = f"🎁 Free: {card.title} ({card.store or 'PC'})"
+    elif card.kind == "deal":
+        thread_title = f"🔥 Deal: {card.title} (-{card.discount_pct}%)"
+    else:
+        thread_title = f"🎬 Movie Pick: {card.title}"
+    return thread_title[:100], [embed], view
+
+
+def build_showcase_list_post(
+    cards: list[FeedCard],
+    kind: str,
+    upcoming: list[UpcomingFreebie] | None = None,
+    now: datetime | None = None,
+) -> tuple[str, list[discord.Embed], discord.ui.View]:
+    """Build a fancy bundled showcase for 2+ free games or standout deals (overview + visual art cards + buttons)."""
+    if len(cards) == 1:
+        return build_single_post(cards[0], upcoming=upcoming)
+
+    now = now or datetime.now(timezone.utc)
+    date_lbl = now.strftime("%b %d")
+    shown = cards[:5]  # Discord max 5 buttons per ActionRow, keeps post crisp
+
+    is_free = kind == "free"
+    color = 0x22C55E if is_free else 0x38BDF8
+    emoji = "🎁" if is_free else "🔥"
+
+    # Fancy numbered summary lines
+    lines: list[str] = []
+    for idx, c in enumerate(shown, start=1):
+        price_str = (
+            f"~~{c.original_price}~~ **{c.sale_price}**"
+            if c.original_price and c.sale_price
+            else f"**{c.sale_price or 'FREE'}**"
+        )
+        if not is_free and c.discount_pct:
+            price_str += f" `-{c.discount_pct}%`"
+        meta_parts = [f"`{c.store}`" if c.store else "", price_str]
+        if c.rating_pct:
+            meta_parts.append(f"⭐ **{c.rating_pct}%**")
+        if c.ends_ts:
+            meta_parts.append(f"ends <t:{c.ends_ts}:R>")
+        meta = " · ".join(p for p in meta_parts if p)
+        lines.append(f"**{idx}. [{c.title}]({c.url})**\n┗ {meta}")
+
+    if is_free and upcoming:
+        next_parts = [f"**{u.title}** (<t:{u.starts_ts}:R>)" for u in upcoming[:2]]
+        lines.append("\n⏳ **Coming next on Epic:** " + " · ".join(next_parts))
+
+    header = discord.Embed(
+        title=f"{emoji} {'Free Games to Claim' if is_free else 'Standout Steam Deals'} · {date_lbl}",
+        description="\n\n".join(lines),
+        color=color,
+    )
+    header.set_footer(
+        text=(
+            f"{len(shown)} curated free game{'s' if len(shown) != 1 else ''} · click any button below to claim"
+            if is_free
+            else f"{len(shown)} highly rated Steam deals · ≥{config.STEAM_DEAL_MIN_RATING}% positive"
+        )
+    )
+
+    embeds: list[discord.Embed] = [header]
+    view = discord.ui.View()
+
+    for idx, c in enumerate(shown, start=1):
+        sub = discord.Embed(
+            title=f"{idx}. {c.title}",
+            description=c.description,
+            url=c.url,
+            color=color,
+        )
+        footer_bits = [c.store]
+        if c.original_price and c.sale_price:
+            footer_bits.append(f"{c.original_price} → {c.sale_price}")
+        if c.rating_pct and c.rating_count:
+            footer_bits.append(f"★ {c.rating_pct}% ({c.rating_count:,} reviews)")
+        elif c.rating_pct:
+            footer_bits.append(f"★ {c.rating_pct}%")
+        sub.set_footer(text=" · ".join(b for b in footer_bits if b))
+        if c.image_url:
+            sub.set_image(url=c.image_url)
+        embeds.append(sub)
+
+        btn_label = f"{'Claim' if is_free else 'Steam'}: {c.title}"
+        if len(btn_label) > 36:
+            btn_label = btn_label[:35].rstrip() + "…"
+        view.add_item(
+            discord.ui.Button(label=btn_label, url=c.url, style=discord.ButtonStyle.link)
+        )
+
+    # Clean forum thread title
+    if is_free:
+        if len(shown) == 2 and len(shown[0].title) + len(shown[1].title) <= 52:
+            thread_title = f"🎁 Free Games: {shown[0].title} & {shown[1].title}"
+        else:
+            thread_title = f"🎁 Free Games to Claim · {date_lbl} ({len(shown)} Games)"
+    else:
+        thread_title = f"🔥 Worthwhile Steam Deals · {date_lbl} ({len(shown)} Picks)"
+
+    return thread_title[:100], embeds, view
 
 
 class CommunityFeedCog(commands.Cog):
-    """Curated high-quality Free Games, standout Steam Deals, and Movies."""
+    """Curated high-quality Free Games (Epic & Steam), standout Steam Deals, and Movies."""
 
     feed_group = app_commands.Group(
         name="feed",
@@ -363,22 +561,64 @@ class CommunityFeedCog(commands.Cog):
 
     # --- Data fetchers ---
 
-    async def fetch_epic_free(self) -> list[FeedCard]:
+    async def _lookup_steam_rating(self, title: str) -> tuple[int, int, str] | None:
+        """Cross-check an Epic freebie against Steam reviews via CheapShark."""
+        http = await self._http()
+        try:
+            async with http.get(
+                CHEAPSHARK_DEALS_URL,
+                params={"storeID": "1", "title": title, "pageSize": "5"},
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                rows = await resp.json()
+        except Exception:
+            return None
+
+        target = _norm_title(title)
+        for d in rows or []:
+            cand = _norm_title(d.get("title") or "")
+            if cand != target and target not in cand:
+                continue
+            try:
+                pct = int(d.get("steamRatingPercent") or 0)
+                cnt = int(d.get("steamRatingCount") or 0)
+            except (TypeError, ValueError):
+                continue
+            if pct > 0 and cnt > 0:
+                return pct, cnt, (d.get("steamRatingText") or "").strip()
+        return None
+
+    async def fetch_epic_free(self) -> tuple[list[FeedCard], list[UpcomingFreebie]]:
         http = await self._http()
         try:
             async with http.get(EPIC_FREE_URL) as resp:
                 if resp.status != 200:
-                    return []
+                    return [], []
                 data = await resp.json()
-            return parse_epic_free_games(data)
+            raw_cards, upcoming = parse_epic_free_games(data)
         except Exception as exc:
             log.warning("Epic free games fetch failed: %s", exc)
-            return []
+            return [], []
+
+        curated: list[FeedCard] = []
+        for card in raw_cards:
+            rating = await self._lookup_steam_rating(card.title)
+            if rating:
+                pct, cnt, txt = rating
+                # Skip poorly reviewed shovelware if Steam clearly rates it low
+                if cnt >= 100 and pct < 65:
+                    log.info("Skipping low-rated Epic freebie %s (%s%%, %s reviews)", card.title, pct, cnt)
+                    continue
+                card.rating_pct = pct
+                card.rating_count = cnt
+                card.rating_text = txt
+            curated.append(card)
+        return curated, upcoming
 
     async def fetch_steam_curated(self) -> tuple[list[FeedCard], list[FeedCard]]:
         http = await self._http()
         raw: list[dict] = []
-        # 1) Free-to-keep on Steam
         try:
             async with http.get(
                 CHEAPSHARK_DEALS_URL,
@@ -388,7 +628,6 @@ class CommunityFeedCog(commands.Cog):
                     raw.extend(await resp.json())
         except Exception as exc:
             log.warning("CheapShark Steam free fetch failed: %s", exc)
-        # 2) Top standout Steam deals
         try:
             async with http.get(
                 CHEAPSHARK_DEALS_URL,
@@ -435,7 +674,9 @@ class CommunityFeedCog(commands.Cog):
 
         cards: list[FeedCard] = []
         for m in (data.get("results") or [])[:limit]:
-            trailer_url = await self._fetch_tmdb_trailer(int(m["id"])) if m.get("id") else None
+            trailer_url = (
+                await self._fetch_tmdb_trailer(int(m["id"])) if m.get("id") else None
+            )
             card = build_movie_card(m, trailer_url=trailer_url)
             if card:
                 cards.append(card)
@@ -460,32 +701,52 @@ class CommunityFeedCog(commands.Cog):
             return None
         return None
 
-    # --- Posting ---
+    # --- Forum / Text posting ---
 
-    async def _post_card(
-        self, channel: discord.abc.GuildChannel, card: FeedCard
+    async def _resolve_feed_tag(
+        self, forum: discord.ForumChannel, kind: str
+    ) -> list[discord.ForumTag]:
+        want_name, want_emoji = FEED_TAG_SPECS.get(kind, ("Feed", "📰"))
+        want_cf = want_name.casefold()
+        for t in forum.available_tags:
+            bare = re.sub(r"^[\W_]+", "", t.name).casefold()
+            if t.name.casefold() == want_cf or bare == want_cf or want_cf in t.name.casefold():
+                return [t]
+        try:
+            created = await forum.create_tag(
+                name=want_name,
+                emoji=want_emoji,
+                reason="Community Feed category tag",
+            )
+            return [created]
+        except discord.HTTPException:
+            return []
+
+    async def _send_showcase(
+        self,
+        channel: discord.abc.GuildChannel,
+        kind: str,
+        thread_title: str,
+        embeds: list[discord.Embed],
+        view: discord.ui.View,
     ) -> bool:
-        embed, view = card_to_embed_and_view(card)
         try:
             if isinstance(channel, discord.ForumChannel):
-                tag = next(
-                    (
-                        t
-                        for t in channel.available_tags
-                        if t.name.lower() == card.tag_name.lower()
-                    ),
-                    None,
-                )
-                kwargs = {"name": card.title[:100], "embed": embed, "view": view}
-                if tag:
-                    kwargs["applied_tags"] = [tag]
+                tags = await self._resolve_feed_tag(channel, kind)
+                kwargs: dict = {
+                    "name": thread_title[:100],
+                    "embeds": embeds[:10],
+                    "view": view,
+                }
+                if tags:
+                    kwargs["applied_tags"] = tags
                 await channel.create_thread(**kwargs)
                 return True
             if isinstance(channel, discord.TextChannel):
-                await channel.send(embed=embed, view=view)
+                await channel.send(embeds=embeds[:10], view=view)
                 return True
         except Exception as exc:
-            log.warning("Failed to post community feed card %s: %s", card.item_key, exc)
+            log.warning("Failed to post community feed showcase %s: %s", thread_title, exc)
         return False
 
     async def run_feed_for_guild(
@@ -501,40 +762,57 @@ class CommunityFeedCog(commands.Cog):
         posted = 0
         db = self.bot.db
 
+        # 1) Free Games (Epic Games primary + Steam free-to-keep) — bundled into one fancy list when 2+
         if only_kind in ("all", "free"):
-            epic_free = await self.fetch_epic_free()
+            epic_free, upcoming = await self.fetch_epic_free()
             steam_free, _ = await self.fetch_steam_curated()
-            for card in epic_free + steam_free:
-                if db.was_community_feed_posted(guild_id, card.item_key):
-                    continue
-                if await self._post_card(channel, card):
-                    db.mark_community_feed_posted(guild_id, card.item_key, card.kind, card.title)
-                    posted += 1
+            new_free = [
+                c
+                for c in (epic_free + steam_free)
+                if not db.was_community_feed_posted(guild_id, c.item_key)
+            ]
+            if new_free:
+                title, embeds, view = build_showcase_list_post(
+                    new_free, kind="free", upcoming=upcoming
+                )
+                if await self._send_showcase(channel, "free", title, embeds, view):
+                    for c in new_free[:5]:
+                        db.mark_community_feed_posted(guild_id, c.item_key, c.kind, c.title)
+                    posted += len(new_free[:5])
 
+        # 2) Standout Steam Deals — max 1 roundup/day, only truly high-rated big discounts
         if only_kind in ("all", "deals"):
             recent_deals = db.count_community_feed_recent(guild_id, "deal", hours=24)
             if recent_deals < config.STEAM_DEAL_MAX_PER_DAY or only_kind == "deals":
                 _, steam_deals = await self.fetch_steam_curated()
-                for card in steam_deals:
-                    if db.was_community_feed_posted(guild_id, card.item_key):
-                        continue
-                    if await self._post_card(channel, card):
-                        db.mark_community_feed_posted(guild_id, card.item_key, card.kind, card.title)
-                        posted += 1
-                        break  # Max 1 standout deal per run
+                new_deals = [
+                    c
+                    for c in steam_deals
+                    if not db.was_community_feed_posted(guild_id, c.item_key)
+                ][:3]
+                if new_deals:
+                    title, embeds, view = build_showcase_list_post(new_deals, kind="deal")
+                    if await self._send_showcase(channel, "deal", title, embeds, view):
+                        for c in new_deals:
+                            db.mark_community_feed_posted(guild_id, c.item_key, c.kind, c.title)
+                        posted += len(new_deals)
 
+        # 3) Curated Movie Pick (TMDB) — 1 standout pick every MOVIE_POST_INTERVAL_DAYS
         if only_kind in ("all", "movies") and config.TMDB_API_KEY:
             interval_hours = config.MOVIE_POST_INTERVAL_DAYS * 24
-            recent_movies = db.count_community_feed_recent(guild_id, "movie", hours=interval_hours)
+            recent_movies = db.count_community_feed_recent(
+                guild_id, "movie", hours=interval_hours
+            )
             if recent_movies == 0 or only_kind == "movies":
                 movies = await self.fetch_curated_movies()
                 for card in movies:
                     if db.was_community_feed_posted(guild_id, card.item_key):
                         continue
-                    if await self._post_card(channel, card):
+                    title, embeds, view = build_single_post(card)
+                    if await self._send_showcase(channel, "movie", title, embeds, view):
                         db.mark_community_feed_posted(guild_id, card.item_key, card.kind, card.title)
                         posted += 1
-                        break  # 1 curated movie pick per interval
+                        break
 
         return posted
 
@@ -549,12 +827,15 @@ class CommunityFeedCog(commands.Cog):
 
     # --- Slash Commands ---
 
-    @feed_group.command(name="channel", description="Set the text or forum channel for curated free games, deals, and movies")
-    @app_commands.describe(channel="Text or Forum channel to post curated picks into")
+    @feed_group.command(
+        name="channel",
+        description="Set the forum or text channel for curated free games, deals, and movies",
+    )
+    @app_commands.describe(channel="Forum or Text channel to post curated picks into")
     async def feed_channel(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel | discord.ForumChannel,
+        channel: discord.ForumChannel | discord.TextChannel,
     ) -> None:
         if not interaction.guild:
             return
@@ -566,7 +847,7 @@ class CommunityFeedCog(commands.Cog):
         )
         await interaction.response.send_message(
             f"Curated feed channel set to {channel.mention}.\n"
-            f"Checks every **{config.COMMUNITY_FEED_CHECK_HOURS}h** for high-rated free games & standout Steam deals.\n"
+            f"Monitors **Epic Games** & **Steam** every **{config.COMMUNITY_FEED_CHECK_HOURS}h**.\n"
             f"{tmdb_note}",
             ephemeral=True,
         )
@@ -576,19 +857,22 @@ class CommunityFeedCog(commands.Cog):
         if not interaction.guild:
             return
         self.bot.db.set_community_feed_channel(interaction.guild.id, None)
-        await interaction.response.send_message("Curated feed disabled for this server.", ephemeral=True)
+        await interaction.response.send_message(
+            "Curated feed disabled for this server.", ephemeral=True
+        )
 
     @feed_group.command(name="status", description="Show curated feed configuration")
     async def feed_status(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             return
         ch_id = self.bot.db.get_community_feed_channel(interaction.guild.id)
-        ch_txt = f"<#{ch_id}>" if ch_id else "Not configured (use `/feed channel`)"
+        ch_txt = f"<#{ch_id}>" if ch_id else "Not configured (use `/panel` or `/feed channel`)"
         tmdb_txt = "Configured" if config.TMDB_API_KEY else "Missing `TMDB_API_KEY` in `.env`"
         await interaction.response.send_message(
             f"**Community Feed Status**\n"
             f"- Channel: {ch_txt}\n"
-            f"- Steam Deal bar: ≥{config.STEAM_DEAL_MIN_DISCOUNT}% off, ≥{config.STEAM_DEAL_MIN_RATING}% rating, ≥{config.STEAM_DEAL_MIN_REVIEWS:,} reviews\n"
+            f"- Free Games: Epic Games (rating-checked, skips <65%) + Steam (≥{config.STEAM_FREE_MIN_RATING}%, ≥{config.STEAM_FREE_MIN_REVIEWS:,} reviews)\n"
+            f"- Steam Deals: ≥{config.STEAM_DEAL_MIN_DISCOUNT}% off, ≥{config.STEAM_DEAL_MIN_RATING}% rating, ≥{config.STEAM_DEAL_MIN_REVIEWS:,} reviews\n"
             f"- Movies (TMDB): {tmdb_txt} (≥{config.MOVIE_MIN_RATING}/10, ≥{config.MOVIE_MIN_VOTES} votes)",
             ephemeral=True,
         )
@@ -597,7 +881,7 @@ class CommunityFeedCog(commands.Cog):
     @app_commands.choices(
         kind=[
             app_commands.Choice(name="All", value="all"),
-            app_commands.Choice(name="Free Games", value="free"),
+            app_commands.Choice(name="Free Games (Epic + Steam)", value="free"),
             app_commands.Choice(name="Standout Steam Deals", value="deals"),
             app_commands.Choice(name="Curated Movie", value="movies"),
         ]
@@ -610,7 +894,8 @@ class CommunityFeedCog(commands.Cog):
         ch_id = self.bot.db.get_community_feed_channel(interaction.guild.id)
         if not ch_id:
             await interaction.response.send_message(
-                "Set a channel first with `/feed channel`.", ephemeral=True
+                "Set a channel first in `/panel` → **Community Feed** or `/feed channel`.",
+                ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
@@ -618,29 +903,38 @@ class CommunityFeedCog(commands.Cog):
         await interaction.followup.send(
             f"Posted **{count}** new curated item(s) to <#{ch_id}>."
             if count
-            else "No new items passed the quality bar right now (or they were already posted).",
+            else "No new items cleared the quality bar right now (or they were already posted).",
             ephemeral=True,
         )
 
-    @app_commands.command(name="deals", description="Show the best curated free games & standout Steam deals right now")
+    @app_commands.command(
+        name="deals",
+        description="Show the best curated free games (Epic & Steam) & standout deals right now",
+    )
     async def deals_cmd(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        epic_free = await self.fetch_epic_free()
+        epic_free, upcoming = await self.fetch_epic_free()
         steam_free, steam_deals = await self.fetch_steam_curated()
-        picks = (epic_free + steam_free)[:3] + steam_deals[:2]
-        if not picks:
-            await interaction.followup.send(
-                "Nothing currently clears the quality bar for freebies or standout Steam deals — check back soon!"
+        free_all = epic_free + steam_free
+        if free_all:
+            _, embeds, view = build_showcase_list_post(
+                free_all[:4], kind="free", upcoming=upcoming
             )
+            await interaction.followup.send(embeds=embeds, view=view)
             return
-        embeds = [card_to_embed_and_view(c)[0] for c in picks[:4]]
-        await interaction.followup.send(embeds=embeds)
+        if steam_deals:
+            _, embeds, view = build_showcase_list_post(steam_deals[:3], kind="deal")
+            await interaction.followup.send(embeds=embeds, view=view)
+            return
+        await interaction.followup.send(
+            "Nothing currently clears the quality bar for freebies or standout Steam deals — check back soon!"
+        )
 
-    @app_commands.command(name="movie", description="Get a curated high-rated recent movie recommendation")
+    @app_commands.command(
+        name="movie", description="Get a curated high-rated recent movie recommendation"
+    )
     @app_commands.choices(
-        genre=[
-            app_commands.Choice(name=k.title(), value=k) for k in TMDB_GENRES
-        ]
+        genre=[app_commands.Choice(name=k.title(), value=k) for k in TMDB_GENRES]
     )
     async def movie_cmd(
         self, interaction: discord.Interaction, genre: str | None = None
@@ -660,5 +954,5 @@ class CommunityFeedCog(commands.Cog):
             )
             return
         pick = random.choice(movies)
-        embed, view = card_to_embed_and_view(pick)
-        await interaction.followup.send(embed=embed, view=view)
+        _, embeds, view = build_single_post(pick)
+        await interaction.followup.send(embeds=embeds, view=view)

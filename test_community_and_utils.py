@@ -3,7 +3,12 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
-from community_feed import build_movie_card, filter_steam_deals, parse_epic_free_games
+from community_feed import (
+    build_movie_card,
+    build_showcase_list_post,
+    filter_steam_deals,
+    parse_epic_free_games,
+)
 from database import Database
 from utilities import parse_when
 
@@ -59,8 +64,45 @@ def test_epic_free_filters_dlc_and_inactive():
             }
         }
     }
-    cards = parse_epic_free_games(payload, now=now)
+    cards, upcoming = parse_epic_free_games(payload, now=now)
     assert [c.title for c in cards] == ["Hades"]
+    assert upcoming == []
+
+
+def test_fancy_showcase_bundles_multiple_free_games():
+    import asyncio
+
+    async def check():
+        raw = [
+            {
+                "title": "Portal",
+                "steamAppID": "400",
+                "salePrice": "0.00",
+                "normalPrice": "9.99",
+                "savings": "100",
+                "steamRatingPercent": "98",
+                "steamRatingCount": "120000",
+                "steamRatingText": "Overwhelmingly Positive",
+            },
+            {
+                "title": "Hades",
+                "steamAppID": "1145360",
+                "salePrice": "0.00",
+                "normalPrice": "24.99",
+                "savings": "100",
+                "steamRatingPercent": "98",
+                "steamRatingCount": "220000",
+                "steamRatingText": "Overwhelmingly Positive",
+            },
+        ]
+        free_cards, _ = filter_steam_deals(raw)
+        title, embeds, view = build_showcase_list_post(free_cards, kind="free")
+        assert "Portal" in title and "Hades" in title
+        # 1 overview header + 2 individual cover-art cards
+        assert len(embeds) == 3
+        assert len(view.children) == 2
+
+    asyncio.run(check())
 
 
 def test_steam_deals_strict_quality_bar():
